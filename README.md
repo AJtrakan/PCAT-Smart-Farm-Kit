@@ -1,47 +1,54 @@
 # PCAT Smart Farm Kit
 
-Firmware for the ESP32-S3 boards in the PCAT Smart Farm Kit. A Master board and one or more Slave boards talk to each other over LoRa 2.4 GHz (E28-2G4M20SX / SX1280). The Master forwards data to the server over WiFi and MQTT. Data is shown on the website https://iot.pcat.in.th/Smart_PCAT.
+เฟิร์มแวร์สำหรับบอร์ด ESP32-S3 ของชุด PCAT Smart Farm Kit ประกอบด้วยเครื่องแม่ (Master) 1 เครื่อง และเครื่องลูก (Slave) หลายเครื่อง สื่อสารกันผ่าน LoRa 2.4 GHz (E28-2G4M20SX / SX1280) เครื่องแม่ส่งข้อมูลขึ้นเซิร์ฟเวอร์ผ่าน WiFi + MQTT และดูข้อมูลได้ที่เว็บไซต์ https://iot.pcat.in.th/Smart_PCAT
 
-Current firmware: **1.15.0**
+## เวอร์ชันปัจจุบัน
 
-## Folders
-
-| Folder | Board | Description |
+| อุปกรณ์ | ไฟล์ | เวอร์ชัน |
 |---|---|---|
-| `smart_pcat_master/` | Master (LoRa ID 0) | Connects to WiFi + MQTT, collects data from every Slave over LoRa and sends it to the server, and forwards valve / mode commands to the Slaves |
-| `smart_pcat_slave/` | Slave (LoRa ID 1–16) | Installed in the field plot. Reads the soil sensors (RS485), reads air temperature / humidity, opens and closes the valve, and has a power-save mode (WiFi off, LoRa only) |
+| เครื่องแม่ (Master) | `smart_pcat_master/smart_pcat_master.ino` | **1.15.0** |
+| เครื่องลูก (Slave) | `smart_pcat_slave/smart_pcat_slave.ino` | **1.15.0** |
 
-Both files use the same code. The only difference is `#define LORA_MASTER` (1 = Master, 0 = Slave).
+ดูเวอร์ชันที่ติดตั้งอยู่บนบอร์ดได้ที่หน้าเว็บของอุปกรณ์ `http://<IP เครื่อง>/` ในหัวข้อ "อัปเดตเฟิร์มแวร์ (OTA)" หรือในโค้ดที่บรรทัด `#define FW_VERSION`
 
-## Hardware
+## โครงสร้างโฟลเดอร์
+
+| โฟลเดอร์ | อุปกรณ์ | หน้าที่ |
+|---|---|---|
+| `smart_pcat_master/` | เครื่องแม่ (LoRa ID 0) | ต่อ WiFi + MQTT, รับข้อมูลจากเครื่องลูกทุกตัวทาง LoRa แล้วส่งขึ้นเซิร์ฟเวอร์, ส่งต่อคำสั่งเปิด/ปิดวาล์วและโหมดอัตโนมัติไปยังเครื่องลูก |
+| `smart_pcat_slave/` | เครื่องลูก (LoRa ID 1–16) | ติดตั้งในแปลง อ่านเซนเซอร์ดิน (RS485) และอุณหภูมิ/ความชื้นอากาศ, ควบคุมวาล์วน้ำ, มีโหมดประหยัดพลังงาน (ปิด WiFi ใช้ LoRa อย่างเดียว) |
+
+ทั้งสองไฟล์ใช้โค้ดชุดเดียวกัน ต่างกันเฉพาะ `#define LORA_MASTER` (1 = เครื่องแม่, 0 = เครื่องลูก)
+
+## ฮาร์ดแวร์
 
 - ESP32-S3
 - LoRa 2.4 GHz E28-2G4M20SX (SX1280)
-- RS485 (Modbus RTU), TX=48 RX=45
-  - 7-in-1 soil sensor (UID 1): moisture, temperature, EC, pH, N, P, K
-  - Temperature / humidity sensor (UID 2)
-- AM2302 (DHT22): Master on IO47, Slave on IO39
-- Motorized water valve: IO47 / IO21 (Slave), RELAY1 = IO1, RELAY2 = IO2
-- LED IO13, SW1 button IO6, IN1 IO11, IN2 IO38
-- TPL5010 watchdog (DONE = IO12)
+- RS485 (Modbus RTU) ขา TX=48 RX=45
+  - เซนเซอร์ดิน 7-in-1 (UID 1): ความชื้น อุณหภูมิ EC pH N P K
+  - เซนเซอร์ความชื้น/อุณหภูมิ (UID 2)
+- AM2302 (DHT22): เครื่องแม่ต่อขา IO47, เครื่องลูกต่อขา IO39
+- วาล์วน้ำไฟฟ้า: IO47 / IO21 (เครื่องลูก), RELAY1 = IO1, RELAY2 = IO2
+- LED IO13, ปุ่ม SW1 IO6, สวิตช์ IN1 IO11, IN2 IO38
+- วอทช์ด็อก TPL5010 (ขา DONE = IO12)
 
-## Required libraries (Arduino IDE)
+## ไลบรารีที่ต้องติดตั้ง (Arduino IDE)
 
-- ESP32 board package (Espressif), Board: **ESP32S3 Dev Module**
+- บอร์ด ESP32 (Espressif) เลือกบอร์ด **ESP32S3 Dev Module**
 - RadioLib
 - PubSubClient
 - DHT sensor library (Adafruit)
 
-## Flashing
+## การแฟลชโปรแกรม
 
-1. Open `smart_pcat_master/smart_pcat_master.ino` or `smart_pcat_slave/smart_pcat_slave.ino` in Arduino IDE.
-2. Select the ESP32S3 Dev Module board and the port, then press Upload.
-3. Later updates can be done over OTA: open `http://<device IP>/`, choose the `.bin` file (Sketch → Export Compiled Binary), and press update.
+1. เปิดไฟล์ `smart_pcat_master/smart_pcat_master.ino` หรือ `smart_pcat_slave/smart_pcat_slave.ino` ใน Arduino IDE
+2. เลือกบอร์ด ESP32S3 Dev Module และพอร์ต แล้วกด Upload
+3. ครั้งต่อไปอัปเดตผ่าน OTA ได้ โดยเปิด `http://<IP เครื่อง>/` เลือกไฟล์ `.bin` (เมนู Sketch → Export Compiled Binary) แล้วกดอัปเดต
 
-## First-time setup
+## การตั้งค่าครั้งแรก
 
-1. Hold SW1 while powering on (about 1 second). The device enters config mode.
-2. Connect to the WiFi network `Smart-PCAT-<device ID>` (no password) and open http://192.168.4.1
-3. Enter the WiFi details, MQTT server (topic `PCAT_Kit`), and LoRa ID, then save.
+1. กดปุ่ม SW1 ค้างไว้ขณะเปิดเครื่อง (ประมาณ 1 วินาที) เครื่องจะเข้าโหมดตั้งค่า
+2. ต่อ WiFi ชื่อ `Smart-PCAT-<รหัสเครื่อง>` (ไม่มีรหัสผ่าน) แล้วเปิด http://192.168.4.1
+3. กรอก WiFi, เซิร์ฟเวอร์ MQTT (topic `PCAT_Kit`) และ LoRa ID แล้วกดบันทึก
 
-WiFi and MQTT passwords are stored only in the device's memory (NVS). They are not in the source code.
+รหัสผ่าน WiFi/MQTT เก็บอยู่ในหน่วยความจำของบอร์ด (NVS) เท่านั้น ไม่ได้อยู่ในโค้ด
