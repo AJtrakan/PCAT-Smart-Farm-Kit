@@ -1,0 +1,12 @@
+# เก็บเฉพาะโปรแกรม PCAT Smart Farm Kit (Master + Slave)
+/*
+!/.gitignore
+!/README.md
+!/smart_pcat_master/
+!/smart_pcat_slave/
+
+# ไฟล์ที่คอมไพล์แล้ว ไม่ต้องขึ้น GitHub
+build/
+*.bin
+*.elf
+*.map
