@@ -21,7 +21,7 @@
 #include <ESPmDNS.h>
 #include <DHT.h>
 
-#define FW_VERSION "1.15.0"
+#define FW_VERSION "1.16.0"
 
 #ifndef LORA_MASTER
 #define LORA_MASTER 1   // โปรแกรมนี้เป็น MASTER
@@ -51,6 +51,7 @@
 #define WDT_ENABLE 1      // ส่งพัลส์ DONE ให้ TPL5010 ทุก WDT_FEED_MS
 #define WDT_START_MS 5000 // เริ่มส่งพัลส์หลังบูตเสร็จ (ไม่ยุ่งกับ GPIO12 ช่วงเปิดไฟ)
 #define WDT_FEED_MS 30000 // ส่งพัลส์ทุก 30 วินาที (ครึ่งหนึ่งของ timeout ~1 นาทีของ TPL5010 เผื่อคลาดเคลื่อน)
+#define AUTO_RESTART_MS (LORA_MASTER ? 86400000UL : 0UL)  // Master: รีเซ็ตตัวเองทุก 24 ชั่วโมง (0 = ไม่รีเซ็ต) กันเครื่องค้าง
 
 unsigned long wdtManualCount = 0;
 
@@ -1408,7 +1409,21 @@ void setup() {
   }
 }
 
+// รีเซ็ตตัวเองเมื่อครบ AUTO_RESTART_MS (ไม่รีเซ็ตระหว่างอัปเดตเฟิร์มแวร์หรือวาล์วกำลังเปิด/ปิด)
+void autoRestartLoop() {
+  if (!AUTO_RESTART_MS || millis() < AUTO_RESTART_MS) return;
+  if (Update.isRunning() || valveState == V_OPENING || valveState == V_CLOSING) return;
+  Serial.println("Auto restart (24h)");
+  if (mqtt.connected()) {
+    mqtt.publish((cfg.mqttTopic + "/" + cfg.devId + "/event").c_str(), "auto_restart_24h");
+    mqtt.loop();
+  }
+  delay(200);
+  ESP.restart();
+}
+
 void loop() {
+  autoRestartLoop();
   static unsigned long lastFeed = 0;
   if (millis() - lastFeed >= WDT_FEED_MS) { lastFeed = millis(); feedWatchdog(); }
 
