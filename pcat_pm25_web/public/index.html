@@ -15,8 +15,11 @@ header small{color:var(--mute)}
 main{max-width:1100px;margin:auto;padding:8px 20px 40px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;cursor:pointer;transition:transform .1s}
-.card.pair{grid-column:span 2}
-@media (max-width:600px){.card.pair{grid-column:auto}}
+.card.pair{grid-column:1/-1;padding:20px 24px}
+.card.pair .cols{grid-template-columns:1fr auto 1fr minmax(170px,auto);gap:24px}
+.card.pair .cols .val{font-size:56px}
+.card.pair .eff{padding:16px 28px}
+.card.pair .eff .val{font-size:48px}
 .card:hover{transform:translateY(-2px)}
 .card.sel{outline:2px solid var(--accent)}
 .top{display:flex;justify-content:space-between;align-items:center;gap:8px}
@@ -29,7 +32,7 @@ main{max-width:1100px;margin:auto;padding:8px 20px 40px}
 .sub{display:flex;gap:16px;font-size:14px;color:var(--mute);margin-top:4px;font-variant-numeric:tabular-nums}
 .sub b{color:var(--ink)}
 .cols{display:grid;grid-template-columns:1fr auto 1fr auto;gap:10px;align-items:center;margin-top:8px}
-@media (max-width:600px){.cols{grid-template-columns:1fr 1fr}.arrow{display:none}}
+@media (max-width:640px){.card.pair .cols{grid-template-columns:1fr 1fr;gap:12px}.arrow{display:none}.card.pair .eff{grid-column:1/-1}.card.pair .cols .val{font-size:42px}}
 .cols .lab{font-size:13px;color:var(--mute)}
 .cols .val{margin-top:2px;font-size:40px}
 .arrow{font-size:24px;color:var(--mute)}
@@ -167,7 +170,7 @@ async function loadChart() {
 }
 
 function draw(rows) {
-  const svg = document.getElementById('chart'), W = svg.clientWidth || 800, H = 300, m = {l:38, r:10, t:10, b:26};
+  const svg = document.getElementById('chart'), W = svg.clientWidth || 800, H = 300, m = {l:38, r:24, t:10, b:26};
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   if (!rows.length) { svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="currentColor" opacity=".5">ไม่มีข้อมูลในช่วงนี้</text>`; pts = []; return; }
   const t0 = Date.now() - hours * 3600e3, t1 = Date.now();
