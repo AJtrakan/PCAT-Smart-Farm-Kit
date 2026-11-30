@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PCAT PM2.5</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--ink:#1d2430;--mute:#6b7686;--line:#e3e7ec;--accent:#0a7}
+@media (prefers-color-scheme:dark){:root{--bg:#11151b;--card:#1a2029;--ink:#e6ebf1;--mute:#93a0b1;--line:#2a323d}}
+*{box-sizing:border-box}
+body{margin:0;font-family:"Sarabun","Noto Sans Thai",system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{padding:18px 20px 6px;max-width:1100px;margin:auto;display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+h1{margin:0;font-size:22px}
+header small{color:var(--mute)}
+main{max-width:1100px;margin:auto;padding:8px 20px 40px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;cursor:pointer;transition:transform .1s}
+.card.pair{grid-column:span 2}
+@media (max-width:600px){.card.pair{grid-column:auto}}
+.card:hover{transform:translateY(-2px)}
+.card.sel{outline:2px solid var(--accent)}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.name{font-weight:600}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:5px}
+.st{font-size:12px;color:var(--mute);white-space:nowrap}
+.val{font-size:46px;font-weight:700;line-height:1.1;margin-top:10px;font-variant-numeric:tabular-nums}
+.val small{font-size:15px;font-weight:400;color:var(--mute)}
+.lvl{display:inline-block;padding:3px 10px;border-radius:20px;font-size:13px;font-weight:600;color:#fff;margin:6px 0}
+.sub{display:flex;gap:16px;font-size:14px;color:var(--mute);margin-top:4px;font-variant-numeric:tabular-nums}
+.sub b{color:var(--ink)}
+.cols{display:grid;grid-template-columns:1fr auto 1fr auto;gap:10px;align-items:center;margin-top:8px}
+@media (max-width:600px){.cols{grid-template-columns:1fr 1fr}.arrow{display:none}}
+.cols .lab{font-size:13px;color:var(--mute)}
+.cols .val{margin-top:2px;font-size:40px}
+.arrow{font-size:24px;color:var(--mute)}
+.eff{text-align:center;background:var(--bg);border-radius:12px;padding:10px 16px}
+.eff .val{font-size:36px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-top:18px}
+.ph{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+.ph h2{font-size:17px;margin:0}
+.btns button{border:1px solid var(--line);background:transparent;color:var(--ink);padding:6px 12px;border-radius:8px;cursor:pointer;font:inherit}
+.btns button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+svg{width:100%;height:300px;display:block;margin-top:10px}
+.legend{display:flex;gap:14px;font-size:13px;color:var(--mute);flex-wrap:wrap;margin-top:6px}
+.legend i{display:inline-block;width:12px;height:3px;vertical-align:middle;margin-right:4px}
+.scale{display:flex;gap:6px;flex-wrap:wrap;margin-top:14px;font-size:12px}
+.scale span{padding:3px 8px;border-radius:6px;color:#fff}
+.empty{color:var(--mute);padding:30px;text-align:center}
+#tip{position:fixed;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:13px;display:none;box-shadow:0 4px 14px #0003}
+</style>
+</head>
+<body>
+<header><h1>PCAT PM2.5 ฝุ่นละออง</h1><small id="upd"></small></header>
+<main>
+  <div class="grid" id="cards"><div class="empty">กำลังโหลด...</div></div>
+  <div class="panel" id="panel" style="display:none">
+    <div class="ph"><h2 id="ptitle"></h2>
+      <div class="btns" id="rng"><button data-h="6">6 ชม.</button><button data-h="24" class="on">24 ชม.</button><button data-h="168">7 วัน</button><button data-h="720">30 วัน</button></div>
+    </div>
+    <div class="legend" id="legend"></div>
+    <svg id="chart"></svg>
+    <div class="scale" id="scale"></div>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+const B = '/PM2.5';
+// เกณฑ์ PM2.5 กรมควบคุมมลพิษ (µg/m³)
+const LV = [[15,'ดีมาก','#3bc9db'],[25,'ดี','#40c057'],[37.5,'ปานกลาง','#fab005'],[75,'เริ่มมีผลต่อสุขภาพ','#fd7e14'],[1e9,'มีผลต่อสุขภาพ','#e03131']];
+const lvl = v => LV.find(l => v <= l[0]);
+const IN_C = '#e8590c', OUT_C = '#2f9e44';
+let sel = localStorage.pm25sel || null, hours = 24, units = [];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ago = t => { const s = (Date.now() - new Date(t)) / 1000; return s < 90 ? Math.round(s) + ' วิ.ที่แล้ว' : s < 5400 ? Math.round(s / 60) + ' นาทีที่แล้ว' : Math.round(s / 3600) + ' ชม.ที่แล้ว'; };
+const r0 = v => v != null ? Math.round(v) : '–';
+// ประสิทธิภาพการกรอง = (ขาเข้า - ขาออก) / ขาเข้า
+const effOf = (i, o) => i != null && o != null && i > 0 ? Math.max(-99, Math.min(100, (i - o) / i * 100)) : null;
+document.getElementById('scale').innerHTML = LV.map((l, i) => `<span style="background:${l[2]}">${l[1]} ${i ? +(LV[i-1][0] + 0.1).toFixed(1) : 0}${l[0] < 1e8 ? '–' + l[0] : '+'}</span>`).join('');
+
+// รวมเซนเซอร์ขาเข้า/ขาออกของเครื่องเดียวกันเป็น 1 หน่วย
+function group(devs) {
+  const out = [], pairs = {};
+  for (const d of devs) {
+    const L = d.last || {};
+    if (L.pair && (L.role === 'in' || L.role === 'out')) {
+      const p = pairs[L.pair] || (pairs[L.pair] = { key: L.pair, pair: true, name: L.pairName || L.pair });
+      p[L.role] = d;
+    } else out.push({ key: d.dev, pair: false, name: d.name || d.dev, d });
+  }
+  // ตัดการ์ดเดี่ยวที่เป็นเซนเซอร์ของคู่ (ข้อมูลเก่าก่อนมี pair)
+  const inPair = new Set(Object.values(pairs).flatMap(p => [p.in?.dev, p.out?.dev]));
+  return [...Object.values(pairs), ...out.filter(u => !inPair.has(u.key))].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const statusDot = on => `<span class="st"><span class="dot" style="background:${on ? '#40c057' : '#adb5bd'}"></span>${on ? 'ออนไลน์' : 'ออฟไลน์'}</span>`;
+const lvlTag = v => { const l = v != null ? lvl(v) : null; return l ? `<span class="lvl" style="background:${l[2]}">${l[1]}</span>` : ''; };
+
+function pairCard(u) {
+  const I = u.in?.last || {}, O = u.out?.last || {}, e = effOf(I.pm25, O.pm25);
+  const on = u.in?.status === 'online' || u.out?.status === 'online';
+  const ts = [I.ts, O.ts].filter(Boolean).sort().pop();
+  const ec = e == null ? 'var(--mute)' : e >= 80 ? '#2f9e44' : e >= 50 ? '#f08c00' : '#e03131';
+  return `<div class="card pair ${u.key === sel ? 'sel' : ''}" data-key="${esc(u.key)}">
+    <div class="top"><span class="name">เครื่องกรองอากาศ · ${esc(u.name)}</span>${statusDot(on)}</div>
+    <div class="cols">
+      <div><div class="lab"><i class="dot" style="background:${IN_C}"></i>ขาเข้า PM2.5</div><div class="val">${r0(I.pm25)} <small>µg/m³</small></div>${lvlTag(I.pm25)}
+        <div class="sub"><span>PM1 <b>${r0(I.pm1)}</b></span><span>PM10 <b>${r0(I.pm10)}</b></span></div></div>
+      <div class="arrow">→</div>
+      <div><div class="lab"><i class="dot" style="background:${OUT_C}"></i>ขาออก PM2.5</div><div class="val">${r0(O.pm25)} <small>µg/m³</small></div>${lvlTag(O.pm25)}
+        <div class="sub"><span>PM1 <b>${r0(O.pm1)}</b></span><span>PM10 <b>${r0(O.pm10)}</b></span></div></div>
+      <div class="eff"><div class="lab">กรองได้</div><div class="val" style="color:${ec}">${e != null ? Math.round(e) + '%' : '–'}</div><div class="lab">PM2.5</div></div>
+    </div>
+    <div class="st" style="margin-top:8px">${esc(u.key)}${ts ? ' · ' + ago(ts) : ''}</div></div>`;
+}
+
+function singleCard(u) {
+  const d = u.d, L = d.last || {};
+  return `<div class="card ${u.key === sel ? 'sel' : ''}" data-key="${esc(u.key)}">
+    <div class="top"><span class="name">${esc(u.name)}</span>${statusDot(d.status === 'online')}</div>
+    <div class="val">${r0(L.pm25)} <small>µg/m³ PM2.5</small></div>${lvlTag(L.pm25)}
+    <div class="sub"><span>PM1.0 <b>${r0(L.pm1)}</b></span><span>PM10 <b>${r0(L.pm10)}</b></span></div>
+    <div class="st" style="margin-top:6px">${esc(d.dev)}${L.ts ? ' · ' + ago(L.ts) : ''}</div></div>`;
+}
+
+async function loadDevices() {
+  let devs; try { devs = await (await fetch(B + '/api/devices')).json(); } catch { return; }
+  units = group(devs);
+  if (!sel || !units.find(u => u.key === sel)) sel = units[0]?.key || null;
+  const el = document.getElementById('cards');
+  if (!units.length) { el.innerHTML = '<div class="empty">ยังไม่มีเครื่องส่งข้อมูลเข้ามา</div>'; return; }
+  el.innerHTML = units.map(u => u.pair ? pairCard(u) : singleCard(u)).join('');
+  el.querySelectorAll('.card').forEach(c => c.onclick = () => { sel = localStorage.pm25sel = c.dataset.key; loadDevices(); loadChart(); });
+  document.getElementById('upd').textContent = 'อัปเดต ' + new Date().toLocaleTimeString('th-TH');
+}
+
+const hist = dev => fetch(`${B}/api/history?dev=${encodeURIComponent(dev)}&hours=${hours}`).then(r => r.json());
+let pts = [], series = [];
+async function loadChart() {
+  const panel = document.getElementById('panel'), u = units.find(x => x.key === sel);
+  if (!u) { panel.style.display = 'none'; return; }
+  panel.style.display = '';
+  document.getElementById('ptitle').textContent = 'ย้อนหลัง · ' + u.name;
+  let rows, note = '';
+  try {
+    if (u.pair) {
+      const [hi, ho] = await Promise.all([u.in ? hist(u.in.dev) : { rows: [] }, u.out ? hist(u.out.dev) : { rows: [] }]);
+      const m = new Map();
+      for (const r of hi.rows) m.set(r.t, { t: r.t, in: r.pm25 });
+      for (const r of ho.rows) (m.get(r.t) || m.set(r.t, { t: r.t }).get(r.t)).out = r.pm25;
+      rows = [...m.values()].sort((a, b) => new Date(a.t) - new Date(b.t));
+      rows.forEach(r => r.eff = effOf(r.in, r.out));
+      series = [{ k: 'in', c: IN_C, w: 2.6, n: 'ขาเข้า PM2.5' }, { k: 'out', c: OUT_C, w: 2.6, n: 'ขาออก PM2.5' }];
+      const both = rows.filter(r => r.in != null && r.out != null);
+      if (both.length) {
+        const ai = both.reduce((s, r) => s + r.in, 0) / both.length, ao = both.reduce((s, r) => s + r.out, 0) / both.length;
+        note = `เฉลี่ยช่วงนี้: เข้า ${ai.toFixed(1)} → ออก ${ao.toFixed(1)} µg/m³ · กรองได้ ${Math.round(effOf(ai, ao))}%`;
+      }
+    } else {
+      const h = await hist(u.key);
+      rows = h.rows;
+      series = [{ k: 'pm1', c: '#868e96', w: 1.5, n: 'PM1.0' }, { k: 'pm10', c: '#1c7ed6', w: 1.8, n: 'PM10' }, { k: 'pm25', c: IN_C, w: 2.6, n: 'PM2.5' }];
+      if (h.avg24 != null) note = `เฉลี่ย 24 ชม. PM2.5 = ${h.avg24} µg/m³`;
+    }
+  } catch { return; }
+  document.getElementById('legend').innerHTML = series.map(s => `<span><i style="background:${s.c}"></i>${s.n}</span>`).join('') + `<span>${note}</span>`;
+  draw(rows);
+}
+
+function draw(rows) {
+  const svg = document.getElementById('chart'), W = svg.clientWidth || 800, H = 300, m = {l:38, r:10, t:10, b:26};
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  if (!rows.length) { svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="currentColor" opacity=".5">ไม่มีข้อมูลในช่วงนี้</text>`; pts = []; return; }
+  const t0 = Date.now() - hours * 3600e3, t1 = Date.now();
+  const ymax = Math.max(50, ...rows.flatMap(r => series.map(s => r[s.k] || 0))) * 1.1;
+  const X = t => m.l + (new Date(t) - t0) / (t1 - t0) * (W - m.l - m.r), Y = v => H - m.b - v / ymax * (H - m.t - m.b);
+  let s = '', prev = 0;
+  for (const l of LV) { const top = Math.min(l[0], ymax); if (prev < ymax) s += `<rect x="${m.l}" y="${Y(top)}" width="${W-m.l-m.r}" height="${Y(prev)-Y(top)}" fill="${l[2]}" opacity=".08"/>`; prev = l[0]; }
+  const step = ymax > 200 ? 50 : ymax > 100 ? 25 : 10;
+  for (let v = 0; v <= ymax; v += step) s += `<line x1="${m.l}" x2="${W-m.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".08"/><text x="${m.l-6}" y="${Y(v)+4}" text-anchor="end" font-size="11" fill="currentColor" opacity=".55">${v}</text>`;
+  const nt = Math.max(2, Math.floor((W - m.l) / 110));
+  for (let i = 0; i <= nt; i++) {
+    const t = t0 + (t1 - t0) * i / nt, dt = new Date(t);
+    const lab = hours <= 24 ? dt.toLocaleTimeString('th-TH', {hour:'2-digit', minute:'2-digit'}) : dt.toLocaleDateString('th-TH', {day:'numeric', month:'short'});
+    s += `<text x="${X(t)}" y="${H-8}" text-anchor="middle" font-size="11" fill="currentColor" opacity=".55">${lab}</text>`;
+  }
+  const gap = (hours <= 24 ? 300 : hours <= 168 ? 1800 : 3600) * 2500;
+  for (const sr of series) {
+    let d = '', pt = 0;
+    for (const r of rows) { if (r[sr.k] == null) continue; const t = +new Date(r.t); d += (d && t - pt < gap ? 'L' : 'M') + X(r.t).toFixed(1) + ',' + Y(r[sr.k]).toFixed(1); pt = t; }
+    s += `<path d="${d}" fill="none" stroke="${sr.c}" stroke-width="${sr.w}" stroke-linejoin="round" stroke-linecap="round"/>`;
+  }
+  s += `<line id="cur" y1="${m.t}" y2="${H-m.b}" stroke="currentColor" opacity="0" />`;
+  svg.innerHTML = s;
+  pts = rows.map(r => ({x: X(r.t), r}));
+}
+
+const tip = document.getElementById('tip'), svgEl = document.getElementById('chart');
+svgEl.addEventListener('mousemove', e => {
+  if (!pts.length) return;
+  const bx = svgEl.getBoundingClientRect(), x = (e.clientX - bx.left) * (svgEl.viewBox.baseVal.width / bx.width);
+  const p = pts.reduce((a, b) => Math.abs(b.x - x) < Math.abs(a.x - x) ? b : a);
+  const cur = document.getElementById('cur'); cur.setAttribute('x1', p.x); cur.setAttribute('x2', p.x); cur.setAttribute('opacity', '.3');
+  tip.style.display = 'block'; tip.style.left = (e.clientX + 14) + 'px'; tip.style.top = (e.clientY - 10) + 'px';
+  tip.innerHTML = new Date(p.r.t).toLocaleString('th-TH', {dateStyle:'short', timeStyle:'short'}) + '<br>' +
+    series.slice().reverse().map(s => `<b style="color:${s.c}">${s.n} ${p.r[s.k] ?? '–'}</b>`).join(' · ') +
+    (p.r.eff != null ? `<br>กรองได้ ${Math.round(p.r.eff)}%` : '');
+});
+svgEl.addEventListener('mouseleave', () => { tip.style.display = 'none'; const c = document.getElementById('cur'); if (c) c.setAttribute('opacity', 0); });
+document.querySelectorAll('#rng button').forEach(b => b.onclick = () => {
+  hours = +b.dataset.h; document.querySelectorAll('#rng button').forEach(x => x.classList.toggle('on', x === b)); loadChart();
+});
+window.addEventListener('resize', () => loadChart());
+loadDevices().then(loadChart);
+setInterval(() => loadDevices().then(loadChart), 30000);
+</script>
+</body>
+</html>

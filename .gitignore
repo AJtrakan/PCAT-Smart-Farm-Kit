@@ -4,6 +4,10 @@
 !/README.md
 !/smart_pcat_master/
 !/smart_pcat_slave/
+!/pcat_pm25/
+!/pcat_pm25_web/
+!/pms7003_test/
+!/pin_probe/
 
 # ไฟล์ที่คอมไพล์แล้ว ไม่ต้องขึ้น GitHub
 build/

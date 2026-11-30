@@ -1,0 +1,8 @@
+{
+  "name": "pcat-pm25-web",
+  "version": "1.0.0",
+  "private": true,
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "mqtt": "^5.10.0", "pg": "^8.13.0" }
+}
