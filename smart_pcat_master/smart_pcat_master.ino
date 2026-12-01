@@ -21,7 +21,7 @@
 #include <ESPmDNS.h>
 #include <DHT.h>
 
-#define FW_VERSION "1.16.0"
+#define FW_VERSION "1.16.1"
 
 #ifndef LORA_MASTER
 #define LORA_MASTER 1   // โปรแกรมนี้เป็น MASTER
@@ -42,6 +42,9 @@
 #define IN2_PIN 38   // สวิตช์ IN2 (กด = LOW)
 #define DATA_SEND_MS 60000 // ส่งข้อมูลอุณหภูมิ/ความชื้น ทุก 1 นาที (MQTT status + Master ถาม Slave ทาง LoRa)
 #define DHT_READ_MS 5000  // อ่าน AM2302 ทุก 5 วินาที
+#define DHT_RETRY_MS 2500 // อ่านพลาด: ลองใหม่เร็วขึ้น (เซนเซอร์ต้องเว้นอย่างน้อย 2 วินาที)
+#define DHT_HOLD_MS 300000UL  // อ่านพลาด: คงค่าล่าสุดไว้ 5 นาที ก่อนแสดงเป็นค่าว่าง
+#define DHT_REINIT_FAILS 12   // พลาดติดกัน 12 ครั้ง (~30 วินาที): รีเซ็ตขา DATA แล้วเริ่มเซนเซอร์ใหม่
 #define RS485_TX   48   // RS485 (Modbus RTU, ทิศทางอัตโนมัติ) — ทดสอบจริงแล้ว: TX=48 RX=45
 #define RS485_RX   45
 #define SOIL_ADDR  1    // เซนเซอร์ 1: ดิน 7-in-1 (ความชื้น อุณหภูมิ EC pH N P K) UID 1
@@ -263,20 +266,34 @@ uint32_t scanStartMs = 0;
 // ---------- AM2302 ----------
 DHT dht(DHT_PIN, DHT22);
 float curTemp = NAN, curHum = NAN;
-uint32_t dhtFail = 0;
+uint32_t dhtFail = 0, dhtFailTotal = 0, dhtReinits = 0, dhtOkMs = 0;
+
+// เซนเซอร์ค้าง: ดึงขา DATA ลง LOW ชั่วครู่ แล้วเริ่มใหม่ (ถ้ายังค้างอยู่ ต้องถอดไฟเลี้ยงเซนเซอร์)
+void dhtReinit() {
+  pinMode(DHT_PIN, OUTPUT);
+  digitalWrite(DHT_PIN, LOW);
+  delay(20);
+  pinMode(DHT_PIN, INPUT_PULLUP);
+  dht.begin();
+  dhtReinits++;
+  Serial.printf("AM2302: re-init #%lu\n", dhtReinits);
+}
 
 void sensorLoop() {
   static uint32_t last = 0;
-  if (last && millis() - last < DHT_READ_MS) return;
+  if (last && millis() - last < (dhtFail ? DHT_RETRY_MS : DHT_READ_MS)) return;
   last = millis();
-  float h = dht.readHumidity(), t = dht.readTemperature();
+  float h = NAN, t = NAN;
+  if (dht.read(true)) { h = dht.readHumidity(); t = dht.readTemperature(); }
   if (isnan(h) || isnan(t)) {
-    dhtFail++;
-    if (dhtFail >= 3) { curTemp = NAN; curHum = NAN; }   // fail 3 times in a row -> no value
-    Serial.println("AM2302: read fail");
+    dhtFail++; dhtFailTotal++;
+    if (!dhtOkMs || millis() - dhtOkMs > DHT_HOLD_MS) { curTemp = NAN; curHum = NAN; }   // คงค่าเดิมไว้ 5 นาที
+    if (dhtFail % DHT_REINIT_FAILS == 0) dhtReinit();
+    Serial.printf("AM2302: read fail (%lu in a row)\n", dhtFail);
     return;
   }
   dhtFail = 0;
+  dhtOkMs = millis();
   curTemp = t; curHum = h;
 }
 
@@ -978,7 +995,9 @@ String fnum(float v) { return isnan(v) ? String("null") : String(v, 2); }
 void handleLoraJson() {
   uint32_t now = millis();
   String j = "{\"ok\":" + String(loraOk ? "true" : "false") + ",\"id\":" + cfg.loraAddr +
-             ",\"ch\":" + cfg.loraCh + ",\"temp\":" + fnum(curTemp) + ",\"hum\":" + fnum(curHum) + ",\"in1\":" + String(in1) + ",\"in2\":" + String(in2) + ",\"auto\":" + String(autoMode ? 1 : 0) + ",\"soil\":" + soilJson(soilVal) + ",\"soilBaud\":" + String(soilBaud) + ",\"mhz\":" + String(loraFreqMHz(), 0) +
+             ",\"ch\":" + cfg.loraCh + ",\"temp\":" + fnum(curTemp) + ",\"hum\":" + fnum(curHum) +
+             ",\"dhtAgo\":" + (dhtOkMs ? String((now - dhtOkMs) / 1000) : String("null")) + ",\"dhtFail\":" + dhtFailTotal + ",\"dhtReinit\":" + dhtReinits +
+             ",\"in1\":" + String(in1) + ",\"in2\":" + String(in2) + ",\"auto\":" + String(autoMode ? 1 : 0) + ",\"soil\":" + soilJson(soilVal) + ",\"soilBaud\":" + String(soilBaud) + ",\"mhz\":" + String(loraFreqMHz(), 0) +
              ",\"total\":" + rxTotal + ",\"txOk\":" + txOkCount + ",\"txFail\":" + txFailCount + ",\"txCode\":" + lastTxCode + ",\"irq\":" + radio.getIrqStatus() + ",\"scanning\":" +
              ((scanStartMs && now - scanStartMs < SCAN_WINDOW_MS) ? "true" : "false") + ",\"log\":[";
   for (int k = 0; k < rxLogCount; k++) {
