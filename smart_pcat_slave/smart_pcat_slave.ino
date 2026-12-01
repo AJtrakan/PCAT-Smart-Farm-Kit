@@ -441,7 +441,16 @@ uint32_t mImgLen = 0, mImgGot = 0;
 uint16_t mImgNext = 0;
 uint8_t mImgFrom = 0;
 String mImgDev;
-String imgDbg, camDbg;                         // สถานะรูปล่าสุด (แสดงใน /lora.json)
+String imgDbg, camDbg;
+// คำสั่งจากเว็บถึงกล้องทาง LoRa (กล้องต่อ WiFi ไม่ได้)
+// กล่อง: เก็บคำสั่งไว้ ให้กล้องตอนกล้องทัก (CAMOK <คำสั่ง>) แล้วแจ้ง Master ว่าส่งแล้ว (CAMDONE)
+String camCmd, camCmdDone, boxMsg;
+uint32_t camCmdDoneMs = 0, boxMsgMs = 0, camHiMs = 0;
+uint8_t boxMsgTries = 0;
+// Master: กล้องที่อยู่หลังกล่องแต่ละตัว (จำใน NVS "camL" = "dev:id;dev:id")
+struct CamLink { String dev, cmd, boxCmd; uint8_t id; uint32_t ms; uint8_t tries; bool sub; };
+CamLink camLinks[4];
+int camLinkN = 0;                         // สถานะรูปล่าสุด (แสดงใน /lora.json)
 String camDev, camPending, camLast;     // camPending = ผลที่ยังไม่ได้รับ CAMOK จาก Master
 uint32_t camSeenMs = 0, camSentMs = 0, camOkMs = 0;
 uint8_t camTries = 0;         // เวลาที่หน้าสอบเทียบถามค่าล่าสุด (ระหว่างสอบเทียบอ่านเซนเซอร์ถี่ขึ้น)
@@ -749,11 +758,77 @@ bool camPublish(const String& body, const String& via) {
   return ok;
 }
 
+String camCmdTopic(const String& dev) { return cfg.mqttTopic + "/" + dev + "/cmd"; }
+
+void camLinksSave() {
+  String v;
+  for (int i = 0; i < camLinkN; i++) v += camLinks[i].dev + ":" + String(camLinks[i].id) + ";";
+  prefs.begin("wifi", false); prefs.putString("camL", v); prefs.end();
+}
+
+void camLinksLoad() {
+  if (!LORA_MASTER) return;
+  prefs.begin("wifi", true);
+  String v = prefs.getString("camL", "");
+  prefs.end();
+  int pos = 0;
+  while (camLinkN < 4 && pos < (int)v.length()) {
+    int c = v.indexOf(':', pos), e = v.indexOf(';', pos);
+    if (c < 0 || e < 0) break;
+    CamLink& k = camLinks[camLinkN++];
+    k.dev = v.substring(pos, c); k.id = v.substring(c + 1, e).toInt();
+    k.cmd = ""; k.boxCmd = ""; k.ms = 0; k.tries = 0; k.sub = false;
+    pos = e + 1;
+  }
+}
+
+int camLinkIdx(const String& dev) {   // -1 = ไม่รู้จัก
+  for (int i = 0; i < camLinkN; i++) if (camLinks[i].dev == dev) return i;
+  return -1;
+}
+
+// Master: กล่องแจ้งว่ามีกล้อง "CAMHI <รหัสกล้อง>" -> จำไว้และฟัง <topic>/<กล้อง>/cmd
+void camLinkHello(uint8_t id, const String& dev) {
+  int ix = camLinkIdx(dev);
+  CamLink* k = ix >= 0 ? &camLinks[ix] : nullptr;
+  if (!k) {
+    if (camLinkN >= 4) return;
+    k = &camLinks[camLinkN++];
+    k->dev = dev; k->cmd = ""; k->boxCmd = ""; k->ms = 0; k->tries = 0; k->sub = false; k->id = id;
+    camLinksSave();
+  } else if (k->id != id) { k->id = id; camLinksSave(); }
+  k->tries = 0;   // กล่องอยู่: ส่งคำสั่งที่ค้างได้อีก
+  k->boxCmd = "?";   // กล่องอาจรีเซ็ต (คำสั่งหาย): ส่งคำสั่งล่าสุดให้ใหม่
+  if (mqtt.connected() && !k->sub) { mqtt.subscribe(camCmdTopic(dev).c_str()); k->sub = true; }
+}
+
+// Master: ส่งคำสั่งล่าสุดของกล้องไปเก็บที่กล่อง จนกล่องตอบ CAMCMDOK
+void camLinkLoop() {
+  if (!LORA_MASTER || !loraOk) return;
+  if (scanStartMs && millis() - scanStartMs < SCAN_WINDOW_MS) return;
+  for (int i = 0; i < camLinkN; i++) {
+    CamLink& k = camLinks[i];
+    if (mqtt.connected() && !k.sub) { mqtt.subscribe(camCmdTopic(k.dev).c_str()); k.sub = true; }
+    if (k.cmd == k.boxCmd || k.tries >= 12 || (k.ms && millis() - k.ms < 5000)) continue;
+    k.tries++;
+    k.ms = millis();
+    loraSend("CMD " + String(k.id) + " CAMCMD " + (k.cmd.length() ? k.cmd : String("-")));
+    return;
+  }
+}
+
 void camHandleLine(const String& line) {
   if (line.startsWith("CAMHELLO ")) {
     camDev = line.substring(9);
     camSeenMs = millis();
-    RS485.print("CAMOK\n");
+    RS485.print("CAMOK" + (camCmd.length() ? " " + camCmd : String("")) + "\n");
+    if (camCmd.length()) {   // ส่งคำสั่งให้กล้องแล้ว -> แจ้ง Master ให้ล้างคำสั่งบนเว็บ
+      camCmdDone = camCmd; camCmdDoneMs = millis();
+      boxMsg = "CAMDONE " + camDev + " " + camCmd; boxMsgTries = 0; boxMsgMs = 0;
+      Serial.println("CAM: command to camera: " + camCmd);
+      camCmd = "";
+    }
+    if (!camHiMs || millis() - camHiMs > 600000UL) { camHiMs = millis(); loraSend("CAMHI " + camDev); }   // แจ้ง Master ว่ามีกล้อง
     return;
   }
   if (line.startsWith("IMG ")) {   // กล้องจะส่งรูป: "IMG <ไบต์>"
@@ -882,6 +957,10 @@ void camLoop() {
     if (ch == '\n') { camHandleLine(buf); buf = ""; }
     else if (ch != '\r' && buf.length() < 300) buf += ch;
   }
+  if (boxMsg.length() && loraOk && (!boxMsgMs || millis() - boxMsgMs > 5000UL + cfg.loraAddr * 300UL)) {
+    if (++boxMsgTries > 12) boxMsg = "";
+    else { boxMsgMs = millis(); loraSend(boxMsg); }
+  }
   imgSendLoop();
   if (!camPending.length()) return;
   if (wifiFallback && mqtt.connected()) {   // โหมด WiFi สำรอง: ส่งขึ้น MQTT เอง
@@ -958,6 +1037,14 @@ void loraHandleRx() {
         String c = sp > 0 ? msg.substring(sp + 1) : "";
         if (sp > 0 && target == cfg.loraAddr) {
           Serial.println("LoRa CMD: " + c);
+          if (c.startsWith("CAMCMD ")) {   // คำสั่งจากเว็บถึงกล้อง ("-" = ไม่มีคำสั่ง)
+            String x = c.substring(7);
+            if (!(x == camCmdDone && millis() - camCmdDoneMs < 600000UL)) camCmd = (x == "-") ? "" : x;   // กันคำสั่งเดิมซ้ำ
+            delay(REPLY_BASE_MS);
+            loraSend("CAMCMDOK " + x);
+            return;
+          }
+          if (c == "DONEOK") { boxMsg = ""; loraStartRx(); return; }
           if (c.startsWith("IMGK ")) {   // Master รับชิ้นรูปแล้ว
             if (imgReady && c.substring(5).toInt() == imgSeq) {
               imgSeq++; imgTries = 0;
@@ -1015,6 +1102,22 @@ void loraHandleRx() {
         if (!isnan(v[5])) setNodeValve(fromId, (int)v[5]);
         setNodeSoil(fromId, v + 6);
         setNodeAuto(fromId, v[15]);
+      } else if (LORA_MASTER && msg.startsWith("CAMHI ")) {
+        updateNode(fromId, fromDev, rssi, snr, NAN, NAN, NAN);
+        camLinkHello(fromId, msg.substring(6));
+      } else if (LORA_MASTER && msg.startsWith("CAMCMDOK ")) {
+        String x = msg.substring(9);
+        for (int i = 0; i < camLinkN; i++)
+          if (camLinks[i].id == fromId) { camLinks[i].boxCmd = (x == "-") ? "" : x; camLinks[i].tries = 0; }
+      } else if (LORA_MASTER && msg.startsWith("CAMDONE ")) {
+        // กล่องส่งคำสั่งให้กล้องแล้ว -> ล้างคำสั่งบนเว็บ (เหมือนกล้องล้างเองตอนใช้ WiFi)
+        int sp = msg.indexOf(' ', 8);
+        String dev = sp > 0 ? msg.substring(8, sp) : msg.substring(8);
+        int ix = camLinkIdx(dev);
+        if (ix >= 0) { camLinks[ix].cmd = ""; camLinks[ix].boxCmd = ""; }
+        if (mqtt.connected()) mqtt.publish(camCmdTopic(dev).c_str(), (const uint8_t*)"", 0, true);
+        delay(REPLY_BASE_MS);
+        loraSend("CMD " + String(fromId) + " DONEOK");
       } else if (LORA_MASTER && msg.startsWith("IMGS ")) {
         // เริ่มรูปใหม่: "IMGS <รหัสกล้อง> <ไบต์>"
         int sp = msg.indexOf(' ', 5);
@@ -1053,7 +1156,7 @@ void loraHandleRx() {
       } else if (LORA_MASTER) {
         updateNode(fromId, fromDev, rssi, snr, NAN);   // เครื่องที่ส่ง heartbeat มา
       }
-      if (LORA_MASTER && !msg.startsWith("IMG")) publishNode(fromId, msg);   // ส่งต่อข้อมูล Slave ไป MQTT
+      if (LORA_MASTER && !msg.startsWith("IMG") && !msg.startsWith("CAM")) publishNode(fromId, msg);   // ส่งต่อข้อมูล Slave ไป MQTT
     }
   } else if (st == RADIOLIB_ERR_CRC_MISMATCH) {
     Serial.println("LoRa RX : CRC error");
@@ -1086,6 +1189,14 @@ void mqttOnMessage(char* topic, byte* payload, unsigned int len) {
   String c;
   for (unsigned int i = 0; i < len && i < 64; i++) c += (char)payload[i];
   c.trim();
+  if (LORA_MASTER) {   // คำสั่งของกล้องที่อยู่หลังกล่อง -> ส่งต่อทาง LoRa
+    for (int i = 0; i < camLinkN; i++)
+      if (String(topic) == camCmdTopic(camLinks[i].dev)) {
+        if (camLinks[i].cmd != c) { camLinks[i].cmd = c; camLinks[i].tries = 0; camLinks[i].ms = 0; }
+        Serial.println("CAM cmd " + camLinks[i].dev + ": '" + c + "'");
+        return;
+      }
+  }
   Serial.println("MQTT cmd: " + c);
   String lc = c; lc.toLowerCase();
   // รับได้ทั้ง "scan" และ JSON เช่น {"cmd":"scan"}
@@ -1188,6 +1299,7 @@ void mqttLoop() {
     String ct = cfg.mqttTopic + "/" + cfg.devId + "/cmd";
     mqtt.subscribe(ct.c_str());
     Serial.println("MQTT subscribe " + ct);
+    for (int i = 0; i < camLinkN; i++) camLinks[i].sub = false;   // ฟัง cmd ของกล้องใหม่ (camLinkLoop)
     if (!LORA_MASTER) {   // Slave: ฟังคำสั่งที่เซิร์ฟเวอร์ส่งให้ Master ด้วย (ยังไม่รู้รหัส Master = ฟังทุกเครื่อง)
       String mt = cfg.mqttTopic + "/" + (cfg.masterDev.length() ? cfg.masterDev : String("+")) + "/cmd";
       mqtt.subscribe(mt.c_str());
@@ -1263,7 +1375,7 @@ void handleLoraJson() {
   String j = "{\"ok\":" + String(loraOk ? "true" : "false") + ",\"id\":" + cfg.loraAddr +
              ",\"ch\":" + cfg.loraCh + ",\"temp\":" + fnum(curTemp) + ",\"hum\":" + fnum(curHum) +
              ",\"dhtAgo\":" + (dhtOkMs ? String((now - dhtOkMs) / 1000) : String("null")) + ",\"dhtFail\":" + dhtFailTotal + ",\"dhtReinit\":" + dhtReinits +
-             ",\"img\":{\"len\":" + String(mImgLen) + ",\"got\":" + String(mImgGot) + ",\"next\":" + String(mImgNext) + ",\"heap\":" + String(ESP.getMaxAllocHeap()) + ",\"dbg\":\"" + imgDbg + "\",\"cam\":\"" + camDbg + "\",\"up\":" + String(millis() / 1000) + "}" +
+             ",\"img\":{\"len\":" + String(mImgLen) + ",\"got\":" + String(mImgGot) + ",\"next\":" + String(mImgNext) + ",\"heap\":" + String(ESP.getMaxAllocHeap()) + ",\"dbg\":\"" + imgDbg + "\",\"cam\":\"" + camDbg + "\",\"up\":" + String(millis() / 1000) + ",\"links\":\"" + [](){ String v; for (int i = 0; i < camLinkN; i++) v += camLinks[i].dev + "@" + String(camLinks[i].id) + " cmd=" + camLinks[i].cmd + " box=" + camLinks[i].boxCmd + "; "; return v; }() + "\"}" +
              ",\"cam\":" + (camMode ? "{\"dev\":\"" + camDev + "\",\"ago\":" + (camSeenMs ? String((now - camSeenMs) / 1000) : String("null")) +
                                        ",\"pending\":" + (camPending.length() ? "true" : "false") + ",\"tries\":" + camTries + "}" : String("null")) +
              ",\"in1\":" + String(in1) + ",\"in2\":" + String(in2) + ",\"auto\":" + String(autoMode ? 1 : 0) + ",\"soil\":" + soilJson(soilVal) + ",\"soilBaud\":" + String(soilBaud) + ",\"mhz\":" + String(loraFreqMHz(), 0) +
@@ -1747,6 +1859,7 @@ void setup() {
   digitalWrite(LED_PIN, LOW);
 
   loadConfig();
+  camLinksLoad();
   printConfig();
   loraBegin();
   dht.begin();
@@ -1834,6 +1947,7 @@ void loop() {
   inputLoop();
   soilLoop();
   camLoop();
+  camLinkLoop();
   valveLoop();
   loraHandleRx();
   // Slave: ส่ง hello ครั้งเดียวหลังบูต (ประกาศตัวกับ Master)
