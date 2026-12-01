@@ -26,6 +26,9 @@
 #ifndef LORA_MASTER
 #define LORA_MASTER 1   // โปรแกรมนี้เป็น MASTER
 #endif
+#ifndef CAM_BOX
+#define CAM_BOX 0   // 1 = กล่องกล้อง AI (smart_pcat_cambox): ขา RS485 ต่อกล้อง PlantCam แทนเซนเซอร์ดิน
+#endif
 
 #define LED_PIN    13
 #define BUTTON_PIN 6
@@ -412,9 +415,9 @@ uint32_t phPollMs = 0;
 
 // ---------- กล้อง AI (PlantCam) ต่อ UART ที่ขา RS485 (ถอดบอร์ด RS485 ออก) ----------
 // สาย: กล้อง TX IO14 -> กล่อง IO45 (RS485_RX), กล้อง RX IO21 <- กล่อง IO48 (RS485_TX), GND ร่วมกัน
-// พบ "CAMHELLO" ครั้งแรก -> โหมดกล้อง (จำใน NVS "cam", ล้างได้ด้วยการบันทึกหน้าตั้งค่า) หยุดอ่านเซนเซอร์ดิน
+// ใช้เฉพาะเฟิร์มแวร์กล่องกล้อง (CAM_BOX 1): ไม่อ่านเซนเซอร์ดิน ฟังกล้องที่ 9600 bps ตลอด
 #define CAM_BAUD 9600
-bool camMode = false;
+const bool camMode = CAM_BOX && !LORA_MASTER;
 String camDev, camPending, camLast;     // camPending = ผลที่ยังไม่ได้รับ CAMOK จาก Master
 uint32_t camSeenMs = 0, camSentMs = 0, camOkMs = 0;
 uint8_t camTries = 0;         // เวลาที่หน้าสอบเทียบถามค่าล่าสุด (ระหว่างสอบเทียบอ่านเซนเซอร์ถี่ขึ้น)
@@ -475,9 +478,8 @@ void soilSetup() {
   phA = prefs.getFloat("phA", 0.01f);
   phB = prefs.getFloat("phB", 0.0f);
   npkK[0] = prefs.getFloat("kN", 1); npkK[1] = prefs.getFloat("kP", 1); npkK[2] = prefs.getFloat("kK", 1);
-  camMode = prefs.getBool("cam", false);
   prefs.end();
-  RS485.begin(9600, SERIAL_8N1, RS485_RX, RS485_TX); }
+  RS485.begin(camMode ? CAM_BAUD : 9600, SERIAL_8N1, RS485_RX, RS485_TX); }
 
 void soilLoop() {
   if (LORA_MASTER) return;   // Master ไม่มีเซนเซอร์ดิน RS485
@@ -494,7 +496,7 @@ void soilLoop() {
       if (mbRead(SOIL_ADDR, 0, 1, r) || mbRead(TH_ADDR, 0, 1, r)) { soilBaud = b; break; }
       feedWatchdog();
     }
-    if (!soilBaud) { RS485.updateBaudRate(CAM_BAUD); return; }   // ไม่พบเซนเซอร์: กลับมาฟังกล้องที่ 9600
+    if (!soilBaud) return;
     Serial.printf("RS485 sensor found at %lu baud\n", soilBaud);
   }
   // เซนเซอร์ 1: 7-in-1 (ความชื้น/10, อุณหภูมิ/10 signed, EC, pH/100, N, P, K)
@@ -721,17 +723,8 @@ bool camPublish(const String& body, const String& via) {
   return ok;
 }
 
-void camEnter() {
-  if (camMode) return;
-  camMode = true;
-  RS485.updateBaudRate(CAM_BAUD);
-  prefs.begin("wifi", false); prefs.putBool("cam", true); prefs.end();
-  Serial.println("CAM: PlantCam found on RS485 pins -> camera mode");
-}
-
 void camHandleLine(const String& line) {
   if (line.startsWith("CAMHELLO ")) {
-    camEnter();
     camDev = line.substring(9);
     camSeenMs = millis();
     RS485.print("CAMOK\n");
@@ -745,7 +738,6 @@ void camHandleLine(const String& line) {
   if (strtol(line.substring(star + 2).c_str(), nullptr, 16) != x) { Serial.println("CAM: bad checksum"); return; }
   String body = line.substring(0, star);
   RS485.print("CAMACK\n");
-  camEnter();
   camSeenMs = millis();
   if (body != camLast) { camLast = body; camPending = body; camTries = 0; camSentMs = 0; }
   Serial.println("CAM: " + body);
@@ -753,7 +745,7 @@ void camHandleLine(const String& line) {
 
 // Slave (กล่องกล้อง): รับผลจากกล้องทาง UART แล้วส่งต่อทาง LoRa จนกว่า Master ตอบ CAMOK
 void camLoop() {
-  if (LORA_MASTER) return;
+  if (!camMode) return;   // เครื่องลูกปกติ / Master: ไม่มีกล้อง
   static String buf;
   while (RS485.available()) {
     char ch = RS485.read();
@@ -1476,7 +1468,6 @@ void handleRoot() {
 
 void handleSave() {
   prefs.begin("wifi", false);
-  prefs.remove("cam");   // บันทึกตั้งค่าใหม่: ล้างโหมดกล้อง (ต่อเซนเซอร์ดินกลับได้)
   prefs.putString("ssid", server.arg("ssid"));
   if (server.arg("pass").length()) prefs.putString("pass", server.arg("pass"));
   String id = server.arg("devId");
