@@ -21,7 +21,7 @@
 #include <ESPmDNS.h>
 #include <DHT.h>
 
-#define FW_VERSION "1.17.1"
+#define FW_VERSION "1.17.2"
 
 #ifndef LORA_MASTER
 #define LORA_MASTER 0   // โปรแกรมนี้เป็น SLAVE
@@ -408,7 +408,16 @@ float phA = 0.01f, phB = 0.0f;
 int32_t phRaw = -1;            // ค่าดิบ pH ล่าสุดจากเซนเซอร์ (reg 0003H)
 float npkK[3] = {1, 1, 1};    // ตัวคูณ N, P, K (ปรับให้ตรงกับเครื่องวัดอ้างอิง) จำไว้ใน NVS
 uint16_t npkRaw[3] = {0, 0, 0};
-uint32_t phPollMs = 0;         // เวลาที่หน้าสอบเทียบถามค่าล่าสุด (ระหว่างสอบเทียบอ่านเซนเซอร์ถี่ขึ้น)
+uint32_t phPollMs = 0;
+
+// ---------- กล้อง AI (PlantCam) ต่อ UART ที่ขา RS485 (ถอดบอร์ด RS485 ออก) ----------
+// สาย: กล้อง TX IO14 -> กล่อง IO45 (RS485_RX), กล้อง RX IO21 <- กล่อง IO48 (RS485_TX), GND ร่วมกัน
+// พบ "CAMHELLO" ครั้งแรก -> โหมดกล้อง (จำใน NVS "cam", ล้างได้ด้วยการบันทึกหน้าตั้งค่า) หยุดอ่านเซนเซอร์ดิน
+#define CAM_BAUD 9600
+bool camMode = false;
+String camDev, camPending, camLast;     // camPending = ผลที่ยังไม่ได้รับ CAMOK จาก Master
+uint32_t camSeenMs = 0, camSentMs = 0, camOkMs = 0;
+uint8_t camTries = 0;         // เวลาที่หน้าสอบเทียบถามค่าล่าสุด (ระหว่างสอบเทียบอ่านเซนเซอร์ถี่ขึ้น)
 
 uint16_t mbCrc(const uint8_t* b, int n) {
   uint16_t c = 0xFFFF;
@@ -466,11 +475,13 @@ void soilSetup() {
   phA = prefs.getFloat("phA", 0.01f);
   phB = prefs.getFloat("phB", 0.0f);
   npkK[0] = prefs.getFloat("kN", 1); npkK[1] = prefs.getFloat("kP", 1); npkK[2] = prefs.getFloat("kK", 1);
+  camMode = prefs.getBool("cam", false);
   prefs.end();
   RS485.begin(9600, SERIAL_8N1, RS485_RX, RS485_TX); }
 
 void soilLoop() {
   if (LORA_MASTER) return;   // Master ไม่มีเซนเซอร์ดิน RS485
+  if (camMode) return;       // ขา RS485 ใช้กับกล้อง AI
   static uint32_t last = 0;
   uint32_t iv = (phPollMs && millis() - phPollMs < 30000) ? 2000 : SOIL_READ_MS;   // กำลังสอบเทียบ pH: อ่านทุก 2 วินาที
   if (last && millis() - last < iv) return;
@@ -483,7 +494,7 @@ void soilLoop() {
       if (mbRead(SOIL_ADDR, 0, 1, r) || mbRead(TH_ADDR, 0, 1, r)) { soilBaud = b; break; }
       feedWatchdog();
     }
-    if (!soilBaud) return;
+    if (!soilBaud) { RS485.updateBaudRate(CAM_BAUD); return; }   // ไม่พบเซนเซอร์: กลับมาฟังกล้องที่ 9600
     Serial.printf("RS485 sensor found at %lu baud\n", soilBaud);
   }
   // เซนเซอร์ 1: 7-in-1 (ความชื้น/10, อุณหภูมิ/10 signed, EC, pH/100, N, P, K)
@@ -671,6 +682,96 @@ void masterHeard(const String& dev) {
   }
 }
 
+// แปลง "CAM dev fw ok cycle batch photos valid canopy change growth baseline state
+//        found total x y conf ai_ms errors sd_mb sleep_min" (21 ค่า) เป็น JSON แบบเดียวกับที่กล้องส่งเอง
+String camJson(const String& body, const String& via, String& dev) {
+  String t[21];
+  int n = 0, pos = 4;
+  if (!body.startsWith("CAM ")) return "";
+  while (pos <= (int)body.length()) {
+    int sp = body.indexOf(' ', pos);
+    if (n >= 21) return "";
+    t[n++] = body.substring(pos, sp < 0 ? body.length() : sp);
+    if (sp < 0) break;
+    pos = sp + 1;
+  }
+  if (n != 21) return "";
+  for (int i = 0; i < 21; i++) {
+    if (!t[i].length()) return "";
+    for (char c : t[i]) if (!isalnum((unsigned char)c) && c != '.' && c != '-' && c != '_') return "";
+  }
+  auto num = [&](int i) { return t[i] == "nan" ? String("null") : t[i]; };
+  auto pos0 = [&](int i) { return t[i].toInt() < 0 ? String("null") : t[i]; };
+  dev = t[0];
+  return "{\"dev\":\"" + t[0] + "\",\"fw\":\"" + t[1] + "\",\"ok\":" + (t[2] == "1" ? "true" : "false") +
+         ",\"cycle\":" + t[3] + ",\"batch\":" + t[4] + ",\"photos\":" + t[5] + ",\"valid_samples\":" + t[6] +
+         ",\"canopy_percent\":" + num(7) + ",\"change_previous_percent\":" + num(8) +
+         ",\"growth_baseline_percent\":" + num(9) + ",\"baseline_percent\":" + num(10) +
+         ",\"ai_state\":\"" + t[11] + "\",\"ai_found\":" + t[12] + ",\"ai_total\":" + t[13] +
+         ",\"ai_x\":" + pos0(14) + ",\"ai_y\":" + pos0(15) + ",\"ai_confidence\":" + num(16) +
+         ",\"ai_elapsed_ms\":" + t[17] + ",\"errors\":" + t[18] + ",\"sd_free_mb\":" + pos0(19) +
+         ",\"rssi\":null,\"sleep_min\":" + t[20] + ",\"via\":\"lora\",\"message\":\"Sent over LoRa via " + via + "\"}";
+}
+
+bool camPublish(const String& body, const String& via) {
+  String dev, j = camJson(body, via, dev);
+  if (!j.length() || !mqtt.connected()) return false;
+  bool ok = mqtt.publish((cfg.mqttTopic + "/" + dev + "/plantcam").c_str(), j.c_str());
+  Serial.println("CAM -> MQTT " + dev + (ok ? " OK" : " FAIL"));
+  return ok;
+}
+
+void camEnter() {
+  if (camMode) return;
+  camMode = true;
+  RS485.updateBaudRate(CAM_BAUD);
+  prefs.begin("wifi", false); prefs.putBool("cam", true); prefs.end();
+  Serial.println("CAM: PlantCam found on RS485 pins -> camera mode");
+}
+
+void camHandleLine(const String& line) {
+  if (line.startsWith("CAMHELLO ")) {
+    camEnter();
+    camDev = line.substring(9);
+    camSeenMs = millis();
+    RS485.print("CAMOK\n");
+    return;
+  }
+  if (!line.startsWith("CAM ")) return;
+  int star = line.lastIndexOf(" *");
+  if (star < 0) return;
+  uint8_t x = 0;
+  for (int i = 0; i < star; i++) x ^= (uint8_t)line[i];
+  if (strtol(line.substring(star + 2).c_str(), nullptr, 16) != x) { Serial.println("CAM: bad checksum"); return; }
+  String body = line.substring(0, star);
+  RS485.print("CAMACK\n");
+  camEnter();
+  camSeenMs = millis();
+  if (body != camLast) { camLast = body; camPending = body; camTries = 0; camSentMs = 0; }
+  Serial.println("CAM: " + body);
+}
+
+// Slave (กล่องกล้อง): รับผลจากกล้องทาง UART แล้วส่งต่อทาง LoRa จนกว่า Master ตอบ CAMOK
+void camLoop() {
+  if (LORA_MASTER) return;
+  static String buf;
+  while (RS485.available()) {
+    char ch = RS485.read();
+    if (ch == '\n') { camHandleLine(buf); buf = ""; }
+    else if (ch != '\r' && buf.length() < 300) buf += ch;
+  }
+  if (!camPending.length()) return;
+  if (wifiFallback && mqtt.connected()) {   // โหมด WiFi สำรอง: ส่งขึ้น MQTT เอง
+    if (camPublish(camPending, cfg.devId)) { camPending = ""; camOkMs = millis(); }
+    return;
+  }
+  if (!loraOk || (camSentMs && millis() - camSentMs < 15000UL + cfg.loraAddr * 500UL)) return;
+  if (camTries >= 20) { camPending = ""; Serial.println("CAM: Master did not confirm, drop"); return; }
+  camTries++;
+  camSentMs = millis();
+  loraSend(camPending);
+}
+
 void setNodeSoil(uint8_t id, const float* v) {
   for (int i = 0; i < nodeCount; i++)
     if (nodes[i].id == id) memcpy(nodes[i].soil, v, sizeof(nodes[i].soil));
@@ -734,6 +835,12 @@ void loraHandleRx() {
         String c = sp > 0 ? msg.substring(sp + 1) : "";
         if (sp > 0 && target == cfg.loraAddr) {
           Serial.println("LoRa CMD: " + c);
+          if (c == "CAMOK") {   // Master ส่งผลกล้องขึ้น MQTT แล้ว
+            camPending = "";
+            camOkMs = millis();
+            loraStartRx();
+            return;
+          }
           if (c == "WIFI ON" || c == "WIFI OFF") {
             wifiReq = (c == "WIFI ON") ? 1 : -1;
             delay(REPLY_BASE_MS);   // รอ Master กลับเข้าโหมดรับ
@@ -776,6 +883,18 @@ void loraHandleRx() {
         if (!isnan(v[5])) setNodeValve(fromId, (int)v[5]);
         setNodeSoil(fromId, v + 6);
         setNodeAuto(fromId, v[15]);
+      } else if (LORA_MASTER && msg.startsWith("CAM ")) {
+        // ผลกล้อง AI จากกล่องกล้อง -> <topic>/<รหัสกล้อง>/plantcam แล้วตอบ CAMOK
+        updateNode(fromId, fromDev, rssi, snr, NAN, NAN, NAN);
+        static String lastCam;
+        String dev;
+        bool ok = msg == lastCam;                      // ส่งซ้ำ (ไม่ได้ยิน CAMOK): ไม่ต้องส่ง MQTT อีก
+        if (!ok && !camJson(msg, fromDev, dev).length()) ok = true;   // ข้อมูลเสีย: ตอบรับเพื่อหยุดส่งซ้ำ
+        else if (!ok && camPublish(msg, fromDev)) { ok = true; lastCam = msg; }
+        if (ok) {
+          delay(REPLY_BASE_MS);   // รอกล่องกลับเข้าโหมดรับ
+          loraSend("CMD " + String(fromId) + " CAMOK");
+        }
       } else if (LORA_MASTER && msg.startsWith("VALVE ")) {
         updateNode(fromId, fromDev, rssi, snr, NAN, NAN, NAN);
         setNodeValve(fromId, valveFromName(msg.substring(6)));
@@ -997,6 +1116,8 @@ void handleLoraJson() {
   String j = "{\"ok\":" + String(loraOk ? "true" : "false") + ",\"id\":" + cfg.loraAddr +
              ",\"ch\":" + cfg.loraCh + ",\"temp\":" + fnum(curTemp) + ",\"hum\":" + fnum(curHum) +
              ",\"dhtAgo\":" + (dhtOkMs ? String((now - dhtOkMs) / 1000) : String("null")) + ",\"dhtFail\":" + dhtFailTotal + ",\"dhtReinit\":" + dhtReinits +
+             ",\"cam\":" + (camMode ? "{\"dev\":\"" + camDev + "\",\"ago\":" + (camSeenMs ? String((now - camSeenMs) / 1000) : String("null")) +
+                                       ",\"pending\":" + (camPending.length() ? "true" : "false") + ",\"tries\":" + camTries + "}" : String("null")) +
              ",\"in1\":" + String(in1) + ",\"in2\":" + String(in2) + ",\"auto\":" + String(autoMode ? 1 : 0) + ",\"soil\":" + soilJson(soilVal) + ",\"soilBaud\":" + String(soilBaud) + ",\"mhz\":" + String(loraFreqMHz(), 0) +
              ",\"total\":" + rxTotal + ",\"txOk\":" + txOkCount + ",\"txFail\":" + txFailCount + ",\"txCode\":" + lastTxCode + ",\"irq\":" + radio.getIrqStatus() + ",\"scanning\":" +
              ((scanStartMs && now - scanStartMs < SCAN_WINDOW_MS) ? "true" : "false") + ",\"log\":[";
@@ -1062,7 +1183,7 @@ String loraSection() {
        "function am(a){return a==1?'<b class=g>อัตโนมัติ ON</b> (RELAY1 ON)':(a==0?'อัตโนมัติ OFF':'-')}"
        "function e(s){return s.replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}"
        "function upd(){fetch('/lora.json').then(function(r){return r.json()}).then(function(d){"
-       "document.getElementById('lsum').innerHTML=(d.ok?'โมดูล OK':'<b class=r>ไม่พบโมดูล</b>')+' | ID '+d.id+' | CH '+d.ch+' ('+d.mhz+' MHz) | รับแล้ว '+d.total+' แพ็กเก็ต<br>AM2302: '+th(d.temp,d.hum)+'<br>'+ins(d.in1,d.in2)+'<br>โหมด: '+am(d.auto)+'<br>RS485 '+(d.soilBaud?'('+d.soilBaud+' bps)<br>เซนเซอร์1 (UID1): '+sl(d.soil)+'<br>เซนเซอร์2 (UID2): '+s2(d.soil):'<span class=r>ไม่พบเซนเซอร์</span>');"
+       "document.getElementById('lsum').innerHTML=(d.ok?'โมดูล OK':'<b class=r>ไม่พบโมดูล</b>')+' | ID '+d.id+' | CH '+d.ch+' ('+d.mhz+' MHz) | รับแล้ว '+d.total+' แพ็กเก็ต<br>AM2302: '+th(d.temp,d.hum)+'<br>'+ins(d.in1,d.in2)+'<br>โหมด: '+am(d.auto)+(d.cam?'<br>กล้อง AI: '+(d.cam.dev||'-')+' | ติดต่อล่าสุด '+(d.cam.ago===null?'-':d.cam.ago+' วินาทีก่อน')+(d.cam.pending?' | <b class=r>รอส่ง LoRa (ครั้งที่ '+d.cam.tries+')</b>':' | ส่งแล้ว'):'')+'<br>RS485 '+(d.soilBaud?'('+d.soilBaud+' bps)<br>เซนเซอร์1 (UID1): '+sl(d.soil)+'<br>เซนเซอร์2 (UID2): '+s2(d.soil):'<span class=r>ไม่พบเซนเซอร์</span>');"
        "var h='';d.log.forEach(function(x){h+='<tr><td>'+x.ago+'s</td><td>'+e(x.data)+'</td><td>'+q(x.rssi)+'</td><td>'+x.snr+'</td></tr>'});"
        "document.getElementById('llog').innerHTML=h?'<table><tr><th>เมื่อ</th><th>ข้อมูล</th><th>RSSI</th><th>SNR</th></tr>'+h+'</table>':'<small>ยังไม่มีข้อมูล</small>';"
        "var s=document.getElementById('sres');if(s){var t='';d.nodes.sort(function(a,b){return a.id-b.id}).forEach(function(n){"
@@ -1355,6 +1476,7 @@ void handleRoot() {
 
 void handleSave() {
   prefs.begin("wifi", false);
+  prefs.remove("cam");   // บันทึกตั้งค่าใหม่: ล้างโหมดกล้อง (ต่อเซนเซอร์ดินกลับได้)
   prefs.putString("ssid", server.arg("ssid"));
   if (server.arg("pass").length()) prefs.putString("pass", server.arg("pass"));
   String id = server.arg("devId");
@@ -1550,6 +1672,7 @@ void loop() {
     sensorLoop();
     inputLoop();
     soilLoop();
+    camLoop();
     valveLoop();
     loraHandleRx();   // รับ LoRa / สแกนได้ในโหมดตั้งค่าด้วย
     blinkLed(500);
@@ -1563,6 +1686,7 @@ void loop() {
   sensorLoop();
   inputLoop();
   soilLoop();
+  camLoop();
   valveLoop();
   loraHandleRx();
   // Slave: ส่ง hello ครั้งเดียวหลังบูต (ประกาศตัวกับ Master)
