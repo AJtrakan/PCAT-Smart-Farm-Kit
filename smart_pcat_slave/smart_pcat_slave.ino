@@ -21,7 +21,7 @@
 #include <ESPmDNS.h>
 #include <DHT.h>
 
-#define FW_VERSION "1.15.0"
+#define FW_VERSION "1.17.0"
 
 #ifndef LORA_MASTER
 #define LORA_MASTER 0   // โปรแกรมนี้เป็น SLAVE
@@ -52,6 +52,8 @@
 #define WDT_START_MS 5000 // เริ่มส่งพัลส์หลังบูตเสร็จ (ไม่ยุ่งกับ GPIO12 ช่วงเปิดไฟ)
 #define WDT_FEED_MS 30000 // ส่งพัลส์ทุก 30 วินาที (ครึ่งหนึ่งของ timeout ~1 นาทีของ TPL5010 เผื่อคลาดเคลื่อน)
 #define AUTO_RESTART_MS (LORA_MASTER ? 86400000UL : 0UL)  // Master: รีเซ็ตตัวเองทุก 24 ชั่วโมง (0 = ไม่รีเซ็ต) กันเครื่องค้าง
+#define MASTER_LOST_MS 300000UL  // Slave: ไม่ได้ยิน Master ทาง LoRa เกิน 5 นาที -> เปิดโหมด WiFi ส่งข้อมูล/รับคำสั่งเอง
+#define WIFI_RETRY_MS  300000UL  // Slave โหมด WiFi: ต่อ WiFi ไม่ได้ -> ลองใหม่ทุก 5 นาที
 
 unsigned long wdtManualCount = 0;
 
@@ -110,7 +112,12 @@ struct Config {
   uint16_t mqttPort;
   uint8_t loraCh;                     // CH 0-40 -> 2402 + 2*CH MHz
   uint8_t loraAddr;                   // LoRa ID 0-16 (0 = Master)
+  String masterDev;                   // Slave: รหัส Master ที่ได้ยินล่าสุดทาง LoRa (ใช้รับคำสั่งในโหมด WiFi)
 } cfg;
+
+// Slave โหมด WiFi สำรอง: เมื่อติดต่อ Master ทาง LoRa ไม่ได้
+bool wifiFallback = false;
+unsigned long lastMasterMs = 0, fallbackTryMs = 0;
 
 // ค่า LoRa คงที่ (ทุกเครื่องต้องเหมือนกัน)
 #define LORA_SF   7
@@ -141,6 +148,7 @@ void loadConfig() {
   cfg.loraCh    = prefs.getUChar("lCh", 0);
   cfg.loraAddr  = prefs.getUChar("lAddr", 1);
   if (cfg.loraAddr > LORA_MAX_ID) cfg.loraAddr = LORA_MAX_ID;
+  cfg.masterDev = prefs.getString("mDev", "");
   prefs.end();
   // ชื่อเครื่องว่าง หรือยังเป็น "Master" -> ใช้รหัส MAC เพื่อให้เว็บค้นหาเครื่องด้วยรหัสได้
   if (cfg.devId.isEmpty() || cfg.devId.equalsIgnoreCase("Master")) cfg.devId = macId();
@@ -309,6 +317,7 @@ void valveLoop() {
     valveState = (valveState == V_OPENING) ? V_OPEN : V_CLOSED;
     Serial.printf("Valve: %s\n", valveName(valveState));
     if (!LORA_MASTER && loraOk) loraSend(String("VALVE ") + valveName(valveState));   // แจ้ง Master เมื่อเปิด/ปิดเสร็จ
+    publishSelfData();   // WiFi: แจ้งเซิร์ฟเวอร์ตรง
   }
 }
 
@@ -620,6 +629,31 @@ void publishNode(uint8_t id, const String& msg) {
   }
 }
 
+// Slave (WiFi): ส่งข้อมูลตัวเองไป <topic>/<รหัสเครื่อง>/data รูปแบบเดียวกับที่ Master ส่งต่อ (มีสถานะวาล์ว)
+void publishSelfData() {
+  if (LORA_MASTER || !mqtt.connected()) return;
+  String j = "{\"id\":" + String(cfg.loraAddr) + ",\"dev\":\"" + jsonEscape(cfg.devId) + "\",\"type\":\"WIFI\"" +
+             ",\"rssi\":null,\"snr\":null,\"rssiNode\":null,\"temp\":" + fnum(curTemp) + ",\"hum\":" + fnum(curHum) +
+             ",\"in1\":" + String(in1) + ",\"in2\":" + String(in2) + ",\"auto\":" + String(autoMode ? 1 : 0) +
+             ",\"soil\":" + soilJson(soilVal) + ",\"valve\":\"" + valveName(valveState) + "\",\"fallback\":" + (wifiFallback ? "true" : "false") + "}";
+  mqttPublish("data", j);
+}
+
+// Slave: ได้รับแพ็กเก็ตจาก Master -> จำรหัส Master และออกจากโหมด WiFi สำรอง
+void masterHeard(const String& dev) {
+  lastMasterMs = millis();
+  if (dev.length() && dev != cfg.masterDev) {
+    cfg.masterDev = dev;
+    prefs.begin("wifi", false); prefs.putString("mDev", dev); prefs.end();
+    Serial.println("Master ID: " + dev);
+  }
+  if (wifiFallback) {
+    wifiFallback = false;   // WiFi จะปิดเองเมื่อครบช่วง 10 นาที (ประหยัดพลังงาน)
+    Serial.println("Master back -> LoRa mode");
+    if (mqtt.connected()) mqttPublish("event", "lora_mode");
+  }
+}
+
 void setNodeSoil(uint8_t id, const float* v) {
   for (int i = 0; i < nodeCount; i++)
     if (nodes[i].id == id) memcpy(nodes[i].soil, v, sizeof(nodes[i].soil));
@@ -675,6 +709,7 @@ void loraHandleRx() {
       uint8_t fromId = data.substring(0, a).toInt();
       String fromDev = data.substring(a + 1, b);
       String msg = data.substring(b + 1);
+      if (!LORA_MASTER && fromId == 0) masterHeard(fromDev);   // ได้ยิน Master -> ใช้ LoRa ตามปกติ
       // Slave: คำสั่งจาก Master "CMD <id> VALVE OPEN|CLOSE"
       if (!LORA_MASTER && msg.startsWith("CMD ")) {
         int sp = msg.indexOf(' ', 4);
@@ -749,7 +784,7 @@ void loraHandleRx() {
 //   "nodes" : ตอบรายชื่อเครื่องลูกที่รู้จักตอนนี้ทันที
 //   "valve <id> open|close" : สั่งวาล์วเครื่องลูกผ่าน LoRa
 bool mqttScanPending = false, mqttNodesNow = false, scanReportDue = false;
-String mqttValveCmd, mqttAutoCmd, mqttWifiCmd;
+String mqttValveCmd, mqttAutoCmd, mqttWifiCmd, slaveValveCmd;
 
 String nodesJson() {
   uint32_t now = millis();
@@ -775,6 +810,24 @@ void mqttOnMessage(char* topic, byte* payload, unsigned int len) {
     int k = lc.indexOf("\"cmd\""), q1 = lc.indexOf('"', lc.indexOf(':', k) + 1), q2 = lc.indexOf('"', q1 + 1);
     if (k >= 0 && q1 > 0 && q2 > q1) { c = c.substring(q1 + 1, q2); lc = c; lc.toLowerCase(); }
   }
+#if !LORA_MASTER
+  // Slave: รับคำสั่งจาก topic ตัวเอง ("valve open") หรือจาก topic ของ Master ("valve <LoRa ID ตัวเอง> open")
+  // -> ใช้ตอนโหมด WiFi สำรอง เมื่อ Master ส่งคำสั่งทาง LoRa มาไม่ถึง
+  bool viaMaster = String(topic) != cfg.mqttTopic + "/" + cfg.devId + "/cmd";
+  int s1 = lc.indexOf(' ');
+  if (s1 < 0) return;
+  String verb = lc.substring(0, s1), rest = lc.substring(s1 + 1);
+  rest.trim();
+  int s2 = rest.indexOf(' ');
+  if (s2 > 0) {
+    if (rest.substring(0, s2).toInt() != cfg.loraAddr) return;   // คำสั่งของเครื่องลูกตัวอื่น
+    rest = rest.substring(s2 + 1); rest.trim();
+  } else if (viaMaster) return;                                    // คำสั่งของ Master เอง
+  if (verb == "valve" && (rest == "open" || rest == "close")) slaveValveCmd = rest;
+  else if (verb == "auto" && (rest == "on" || rest == "off")) mqttAutoCmd = "auto " + rest;
+  else if (verb == "wifi" && (rest == "on" || rest == "off")) mqttWifiCmd = "wifi " + rest;
+  return;
+#endif
   if (lc == "scan") mqttScanPending = true;
   else if (lc == "nodes") mqttNodesNow = true;
   else if (lc.startsWith("valve ")) mqttValveCmd = lc;
@@ -783,6 +836,12 @@ void mqttOnMessage(char* topic, byte* payload, unsigned int len) {
 }
 
 void mqttCmdLoop() {
+  if (slaveValveCmd.length()) {   // Slave: สั่งวาล์วทาง WiFi
+    bool open = slaveValveCmd == "open";
+    slaveValveCmd = "";
+    valveCmd(open);
+    publishSelfData();
+  }
   if (mqttScanPending && loraOk && !(scanStartMs && millis() - scanStartMs < SCAN_WINDOW_MS)) {
     mqttScanPending = false;
     loraScan();
@@ -846,6 +905,11 @@ void mqttLoop() {
     String ct = cfg.mqttTopic + "/" + cfg.devId + "/cmd";
     mqtt.subscribe(ct.c_str());
     Serial.println("MQTT subscribe " + ct);
+    if (!LORA_MASTER) {   // Slave: ฟังคำสั่งที่เซิร์ฟเวอร์ส่งให้ Master ด้วย (ยังไม่รู้รหัส Master = ฟังทุกเครื่อง)
+      String mt = cfg.mqttTopic + "/" + (cfg.masterDev.length() ? cfg.masterDev : String("+")) + "/cmd";
+      mqtt.subscribe(mt.c_str());
+      Serial.println("MQTT subscribe " + mt);
+    }
   }
   mqtt.loop();
   mqttCmdLoop();
@@ -857,8 +921,10 @@ void mqttLoop() {
                   "\",\"rssi\":" + WiFi.RSSI() + ",\"lora\":" + (loraOk ? "true" : "false") +
                   ",\"temp\":" + fnum(curTemp) + ",\"hum\":" + fnum(curHum) + ",\"in1\":" + String(in1) + ",\"in2\":" + String(in2) + ",\"auto\":" + String(autoMode ? 1 : 0) + ",\"ps\":" + String(POWER_SAVE ? 1 : 0) +
                   ",\"soil\":" + soilJson(soilVal) +
+                  ",\"fallback\":" + (wifiFallback ? "true" : "false") +
                   ",\"uptime\":" + (millis() / 1000) + "}";
     mqttPublish("status", json);
+    publishSelfData();   // Slave: สถานะวาล์ว + ข้อมูลแปลง
   }
 }
 
@@ -1351,6 +1417,22 @@ void wifiOnStart() {
   Serial.printf("WiFi ON (command) for %lu min\n", PS_WIFI_MS / 60000);
 }
 
+// Slave: ไม่ได้ยิน Master เกิน MASTER_LOST_MS -> เปิด WiFi ค้างไว้ ส่งข้อมูลขึ้น MQTT และรับคำสั่งเอง
+// ได้ยิน Master อีกครั้ง (masterHeard) -> กลับไปใช้ LoRa, WiFi ปิดเองตามโหมดประหยัดพลังงาน
+void wifiFallbackLoop() {
+  if (LORA_MASTER || !cfg.ssid.length()) return;
+  if (!wifiFallback) {
+    if (millis() - lastMasterMs < MASTER_LOST_MS) return;
+    wifiFallback = true;
+    fallbackTryMs = 0;
+    Serial.println("Master not heard for 5 min -> WiFi mode");
+  }
+  if (wifiOn) { wifiOnMs = millis(); return; }   // เปิดอยู่: ไม่ให้ครบเวลา 10 นาทีแล้วปิด
+  if (fallbackTryMs && millis() - fallbackTryMs < WIFI_RETRY_MS) return;
+  fallbackTryMs = millis();
+  wifiOnStart();
+}
+
 void setup() {
   pinMode(WDT_DONE_PIN, OUTPUT);     // TPL5010 DONE: ประกาศเป็นอย่างแรก
   digitalWrite(WDT_DONE_PIN, HIGH);
@@ -1488,6 +1570,7 @@ void loop() {
 
   // Slave: คำสั่งเปิด/ปิด WiFi, ครบเวลา 10 นาทีปิดเอง (ไม่ปิดระหว่างอัปเดตเฟิร์มแวร์)
   if (!LORA_MASTER) {
+    wifiFallbackLoop();
     if (wifiReq == 1) { wifiReq = 0; wifiOnStart(); }
     else if (wifiReq == -1) { wifiReq = 0; if (!loraOnly) wifiOffNow("command"); }
     if (POWER_SAVE && wifiOn && !Update.isRunning() && millis() - wifiOnMs > PS_WIFI_MS) wifiOffNow("10 min window end");
