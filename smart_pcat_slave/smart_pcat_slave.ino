@@ -20,6 +20,7 @@
 #include <ArduinoOTA.h>
 #include <ESPmDNS.h>
 #include <DHT.h>
+#include <mbedtls/base64.h>
 
 #define FW_VERSION "1.17.1"
 
@@ -416,8 +417,31 @@ uint32_t phPollMs = 0;
 // ---------- กล้อง AI (PlantCam) ต่อ UART ที่ขา RS485 (ถอดบอร์ด RS485 ออก) ----------
 // สาย: กล้อง TX IO21 -> กล่อง IO45 (RS485_RX), กล้อง RX IO20 <- กล่อง IO48 (RS485_TX), GND ร่วมกัน
 // ใช้เฉพาะเฟิร์มแวร์กล่องกล้อง (CAM_BOX 1): ไม่อ่านเซนเซอร์ดิน ฟังกล้องที่ 9600 bps ตลอด
-#define CAM_BAUD 9600
+#define CAM_BAUD 115200
 const bool camMode = CAM_BOX && !LORA_MASTER;
+// รูปจากกล้อง: UART เป็นบล็อก 512 ไบต์ -> LoRa เป็นชิ้น 168 ไบต์ (base64) ทีละชิ้น รอ IMGK จาก Master
+#define IMG_MAX   40000
+#define IMG_CHUNK 168
+#define IMG_BLOCK 512
+uint8_t* imgBuf = nullptr;
+uint32_t imgLen = 0, imgGot = 0;
+bool imgReady = false;                 // รับจากกล้องครบแล้ว รอส่ง LoRa
+String imgDev;
+uint16_t imgSeq = 0, imgChunks = 0;    // ชิ้นที่ 0 = หัว IMGS, 1..imgChunks = ข้อมูล
+uint32_t imgSentMs = 0, imgStartMs = 0;
+uint8_t imgTries = 0;
+int32_t rxBlockIdx = -1;               // กำลังรับบล็อกดิบจากกล้อง
+uint16_t rxBlockN = 0, rxBlockFill = 0;
+uint8_t rxBlockX = 0;
+uint32_t rxBlockMs = 0;
+uint8_t rxBlock[IMG_BLOCK];
+// Master: ประกอบรูปจากชิ้น LoRa
+uint8_t* mImg = nullptr;
+uint32_t mImgLen = 0, mImgGot = 0;
+uint16_t mImgNext = 0;
+uint8_t mImgFrom = 0;
+String mImgDev;
+String imgDbg, camDbg;                         // สถานะรูปล่าสุด (แสดงใน /lora.json)
 String camDev, camPending, camLast;     // camPending = ผลที่ยังไม่ได้รับ CAMOK จาก Master
 uint32_t camSeenMs = 0, camSentMs = 0, camOkMs = 0;
 uint8_t camTries = 0;         // เวลาที่หน้าสอบเทียบถามค่าล่าสุด (ระหว่างสอบเทียบอ่านเซนเซอร์ถี่ขึ้น)
@@ -479,6 +503,7 @@ void soilSetup() {
   phB = prefs.getFloat("phB", 0.0f);
   npkK[0] = prefs.getFloat("kN", 1); npkK[1] = prefs.getFloat("kP", 1); npkK[2] = prefs.getFloat("kK", 1);
   prefs.end();
+  if (camMode) RS485.setRxBufferSize(4096);   // บล็อกรูป 512 ไบต์จากกล้อง
   RS485.begin(camMode ? CAM_BAUD : 9600, SERIAL_8N1, RS485_RX, RS485_TX); }
 
 void soilLoop() {
@@ -717,8 +742,9 @@ String camJson(const String& body, const String& via, String& dev) {
 
 bool camPublish(const String& body, const String& via) {
   String dev, j = camJson(body, via, dev);
-  if (!j.length() || !mqtt.connected()) return false;
+  if (!j.length() || !mqtt.connected()) { camDbg = "pub skip len=" + String(j.length()) + " conn=" + String(mqtt.connected()); return false; }
   bool ok = mqtt.publish((cfg.mqttTopic + "/" + dev + "/plantcam").c_str(), j.c_str());
+  camDbg = "pub " + String(ok ? "ok" : "FAIL") + " len=" + String(j.length()) + " state=" + String(mqtt.state());
   Serial.println("CAM -> MQTT " + dev + (ok ? " OK" : " FAIL"));
   return ok;
 }
@@ -728,6 +754,27 @@ void camHandleLine(const String& line) {
     camDev = line.substring(9);
     camSeenMs = millis();
     RS485.print("CAMOK\n");
+    return;
+  }
+  if (line.startsWith("IMG ")) {   // กล้องจะส่งรูป: "IMG <ไบต์>"
+    uint32_t n = line.substring(4).toInt();
+    if (imgReady) { RS485.print("IMGNO\n"); return; }   // รูปก่อนหน้ายังส่ง LoRa ไม่เสร็จ: ข้ามรูปนี้
+    free(imgBuf); imgBuf = nullptr;
+    if (n > 0 && n <= IMG_MAX) imgBuf = (uint8_t*)malloc(n);
+    if (!imgBuf) { RS485.print("IMGNO\n"); return; }
+    imgLen = n; imgGot = 0;
+    RS485.print("IMGOK\n");
+    return;
+  }
+  if (line.startsWith("B ")) {     // "B <idx> <n> <xor>" แล้วตามด้วยข้อมูลดิบ n ไบต์
+    int a = line.indexOf(' ', 2), b = line.indexOf(' ', a + 1);
+    if (!imgBuf || a < 0 || b < 0) return;
+    rxBlockIdx = line.substring(2, a).toInt();
+    rxBlockN = line.substring(a + 1, b).toInt();
+    rxBlockX = line.substring(b + 1).toInt();
+    if (rxBlockN == 0 || rxBlockN > IMG_BLOCK) { rxBlockIdx = -1; return; }
+    rxBlockFill = 0;
+    rxBlockMs = millis();
     return;
   }
   if (!line.startsWith("CAM ")) return;
@@ -743,15 +790,99 @@ void camHandleLine(const String& line) {
   Serial.println("CAM: " + body);
 }
 
+void camBlockDone() {
+  uint8_t x = 0;
+  for (uint16_t i = 0; i < rxBlockN; i++) x ^= rxBlock[i];
+  uint32_t off = (uint32_t)rxBlockIdx * IMG_BLOCK;
+  if (x == rxBlockX && imgBuf && off + rxBlockN <= imgLen) {
+    memcpy(imgBuf + off, rxBlock, rxBlockN);
+    if (off + rxBlockN > imgGot) imgGot = off + rxBlockN;
+    RS485.print("BK " + String(rxBlockIdx) + "\n");
+    if (imgGot >= imgLen) {
+      imgReady = true; imgDev = camDev; imgSeq = 0; imgTries = 0; imgSentMs = 0; imgStartMs = millis();
+      imgChunks = (imgLen + IMG_CHUNK - 1) / IMG_CHUNK;
+      Serial.printf("CAM: photo %lu bytes -> %u LoRa chunks\n", imgLen, imgChunks);
+    }
+  } else {
+    RS485.print("BE " + String(rxBlockIdx) + "\n");
+  }
+  rxBlockIdx = -1;
+}
+
+void imgDone(const char* why) {
+  Serial.printf("CAM: photo %s (%lu s)\n", why, (millis() - imgStartMs) / 1000);
+  free(imgBuf); imgBuf = nullptr; imgReady = false;
+}
+
+// กล่อง -> Master: ส่งรูปทีละชิ้น รอ IMGK แต่ละชิ้น (ส่งซ้ำทุก 1.6 วินาที สูงสุด 10 ครั้ง)
+void imgSendLoop() {
+  if (!imgReady || camPending.length()) return;   // ส่งผลตัวเลขก่อน
+  if (wifiFallback && mqtt.connected()) {          // โหมด WiFi สำรอง: ส่งรูปขึ้น MQTT เอง
+    String t = cfg.mqttTopic + "/" + imgDev + "/plantcam/image";
+    bool ok = mqtt.beginPublish(t.c_str(), imgLen, false) && mqtt.write(imgBuf, imgLen) == imgLen && mqtt.endPublish();
+    imgDone(ok ? "sent over WiFi" : "WiFi send failed");
+    return;
+  }
+  if (!loraOk || (imgSentMs && millis() - imgSentMs < 1600)) return;
+  if (imgTries >= 10) { imgDone("aborted (no IMGK)"); return; }
+  imgTries++;
+  imgSentMs = millis();
+  if (imgSeq == 0) { loraSend("IMGS " + imgDev + " " + String(imgLen)); return; }
+  uint32_t off = (uint32_t)(imgSeq - 1) * IMG_CHUNK;
+  size_t n = min((uint32_t)IMG_CHUNK, imgLen - off), olen = 0;
+  char b64[IMG_CHUNK * 4 / 3 + 8];
+  mbedtls_base64_encode((unsigned char*)b64, sizeof(b64), &olen, imgBuf + off, n);
+  b64[olen] = 0;
+  loraSend("IMG " + String(imgSeq) + " " + b64);
+}
+
+// Master: รับชิ้นรูป "IMG <k> <base64>" ต่อกันจนครบ แล้วส่ง <topic>/<กล้อง>/plantcam/image
+void masterImgChunk(uint8_t fromId, const String& msg) {
+  int sp = msg.indexOf(' ', 4);
+  if (sp < 0) return;
+  uint16_t k = msg.substring(4, sp).toInt();
+  if (mImg && fromId == mImgFrom && k == mImgNext) {
+    String b = msg.substring(sp + 1);
+    size_t olen = 0;
+    if (mbedtls_base64_decode(mImg + mImgGot, mImgLen - mImgGot, &olen, (const unsigned char*)b.c_str(), b.length()) == 0) {
+      mImgGot += olen;
+      mImgNext++;
+      if (mImgGot >= mImgLen) {
+        String t = cfg.mqttTopic + "/" + mImgDev + "/plantcam/image";
+        bool ok = mqtt.connected() && mqtt.beginPublish(t.c_str(), mImgLen, false);
+        for (uint32_t o = 0; ok && o < mImgLen; o += 1024) {
+          uint32_t n = min((uint32_t)1024, mImgLen - o);
+          ok = mqtt.write(mImg + o, n) == n;
+        }
+        ok = ok && mqtt.endPublish();
+        Serial.printf("IMG %s -> MQTT %s (%lu bytes)\n", mImgDev.c_str(), ok ? "OK" : "FAIL", mImgLen);
+        imgDbg = "done " + mImgDev + " " + String(mImgLen) + " mqtt=" + String(ok ? "ok" : "FAIL");
+        free(mImg); mImg = nullptr;
+      }
+    }
+  }
+  if (k < mImgNext || (!mImg && k + 1 == mImgNext)) {   // รับแล้ว (รวมชิ้นที่ส่งซ้ำ) -> ตอบรับ
+    delay(REPLY_BASE_MS);   // รอกล่องกลับเข้าโหมดรับ (30ms ไม่พอ)
+    loraSend("CMD " + String(fromId) + " IMGK " + String(k));
+  }
+}
+
 // Slave (กล่องกล้อง): รับผลจากกล้องทาง UART แล้วส่งต่อทาง LoRa จนกว่า Master ตอบ CAMOK
 void camLoop() {
   if (!camMode) return;   // เครื่องลูกปกติ / Master: ไม่มีกล้อง
   static String buf;
+  if (rxBlockIdx >= 0 && millis() - rxBlockMs > 1000) rxBlockIdx = -1;   // บล็อกขาด: กล้องจะส่งซ้ำ
   while (RS485.available()) {
+    if (rxBlockIdx >= 0) {
+      rxBlock[rxBlockFill++] = RS485.read();
+      if (rxBlockFill >= rxBlockN) camBlockDone();
+      continue;
+    }
     char ch = RS485.read();
     if (ch == '\n') { camHandleLine(buf); buf = ""; }
     else if (ch != '\r' && buf.length() < 300) buf += ch;
   }
+  imgSendLoop();
   if (!camPending.length()) return;
   if (wifiFallback && mqtt.connected()) {   // โหมด WiFi สำรอง: ส่งขึ้น MQTT เอง
     if (camPublish(camPending, cfg.devId)) { camPending = ""; camOkMs = millis(); }
@@ -827,6 +958,15 @@ void loraHandleRx() {
         String c = sp > 0 ? msg.substring(sp + 1) : "";
         if (sp > 0 && target == cfg.loraAddr) {
           Serial.println("LoRa CMD: " + c);
+          if (c.startsWith("IMGK ")) {   // Master รับชิ้นรูปแล้ว
+            if (imgReady && c.substring(5).toInt() == imgSeq) {
+              imgSeq++; imgTries = 0;
+              imgSentMs = millis() - 1450;   // ส่งชิ้นถัดไปหลัง 150ms (รอ Master กลับเข้าโหมดรับ)
+              if (imgSeq > imgChunks) imgDone("sent over LoRa");
+            }
+            loraStartRx();
+            return;
+          }
           if (c == "CAMOK") {   // Master ส่งผลกล้องขึ้น MQTT แล้ว
             camPending = "";
             camOkMs = millis();
@@ -875,6 +1015,20 @@ void loraHandleRx() {
         if (!isnan(v[5])) setNodeValve(fromId, (int)v[5]);
         setNodeSoil(fromId, v + 6);
         setNodeAuto(fromId, v[15]);
+      } else if (LORA_MASTER && msg.startsWith("IMGS ")) {
+        // เริ่มรูปใหม่: "IMGS <รหัสกล้อง> <ไบต์>"
+        int sp = msg.indexOf(' ', 5);
+        uint32_t n = sp > 0 ? msg.substring(sp + 1).toInt() : 0;
+        free(mImg); mImg = nullptr;
+        if (n > 0 && n <= IMG_MAX) mImg = (uint8_t*)malloc(n);
+        imgDbg = "IMGS n=" + String(n) + " alloc=" + String(mImg ? "ok" : "FAIL") + " heap=" + String(ESP.getMaxAllocHeap());
+        if (mImg) {
+          mImgLen = n; mImgGot = 0; mImgNext = 1; mImgFrom = fromId; mImgDev = msg.substring(5, sp);
+          delay(REPLY_BASE_MS);   // รอกล่องกลับเข้าโหมดรับ (30ms ไม่พอ)
+          loraSend("CMD " + String(fromId) + " IMGK 0");
+        }
+      } else if (LORA_MASTER && msg.startsWith("IMG ")) {
+        masterImgChunk(fromId, msg);
       } else if (LORA_MASTER && msg.startsWith("CAM ")) {
         // ผลกล้อง AI จากกล่องกล้อง -> <topic>/<รหัสกล้อง>/plantcam แล้วตอบ CAMOK
         updateNode(fromId, fromDev, rssi, snr, NAN, NAN, NAN);
@@ -883,6 +1037,7 @@ void loraHandleRx() {
         bool ok = msg == lastCam;                      // ส่งซ้ำ (ไม่ได้ยิน CAMOK): ไม่ต้องส่ง MQTT อีก
         if (!ok && !camJson(msg, fromDev, dev).length()) ok = true;   // ข้อมูลเสีย: ตอบรับเพื่อหยุดส่งซ้ำ
         else if (!ok && camPublish(msg, fromDev)) { ok = true; lastCam = msg; }
+        camDbg += " ack=" + String(ok ? 1 : 0) + " t=" + String(millis() / 1000);
         if (ok) {
           delay(REPLY_BASE_MS);   // รอกล่องกลับเข้าโหมดรับ
           loraSend("CMD " + String(fromId) + " CAMOK");
@@ -898,7 +1053,7 @@ void loraHandleRx() {
       } else if (LORA_MASTER) {
         updateNode(fromId, fromDev, rssi, snr, NAN);   // เครื่องที่ส่ง heartbeat มา
       }
-      if (LORA_MASTER) publishNode(fromId, msg);   // ส่งต่อข้อมูล Slave ไป MQTT
+      if (LORA_MASTER && !msg.startsWith("IMG")) publishNode(fromId, msg);   // ส่งต่อข้อมูล Slave ไป MQTT
     }
   } else if (st == RADIOLIB_ERR_CRC_MISMATCH) {
     Serial.println("LoRa RX : CRC error");
@@ -1108,6 +1263,7 @@ void handleLoraJson() {
   String j = "{\"ok\":" + String(loraOk ? "true" : "false") + ",\"id\":" + cfg.loraAddr +
              ",\"ch\":" + cfg.loraCh + ",\"temp\":" + fnum(curTemp) + ",\"hum\":" + fnum(curHum) +
              ",\"dhtAgo\":" + (dhtOkMs ? String((now - dhtOkMs) / 1000) : String("null")) + ",\"dhtFail\":" + dhtFailTotal + ",\"dhtReinit\":" + dhtReinits +
+             ",\"img\":{\"len\":" + String(mImgLen) + ",\"got\":" + String(mImgGot) + ",\"next\":" + String(mImgNext) + ",\"heap\":" + String(ESP.getMaxAllocHeap()) + ",\"dbg\":\"" + imgDbg + "\",\"cam\":\"" + camDbg + "\",\"up\":" + String(millis() / 1000) + "}" +
              ",\"cam\":" + (camMode ? "{\"dev\":\"" + camDev + "\",\"ago\":" + (camSeenMs ? String((now - camSeenMs) / 1000) : String("null")) +
                                        ",\"pending\":" + (camPending.length() ? "true" : "false") + ",\"tries\":" + camTries + "}" : String("null")) +
              ",\"in1\":" + String(in1) + ",\"in2\":" + String(in2) + ",\"auto\":" + String(autoMode ? 1 : 0) + ",\"soil\":" + soilJson(soilVal) + ",\"soilBaud\":" + String(soilBaud) + ",\"mhz\":" + String(loraFreqMHz(), 0) +
