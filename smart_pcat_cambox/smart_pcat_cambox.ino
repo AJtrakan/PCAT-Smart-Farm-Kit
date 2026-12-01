@@ -414,7 +414,7 @@ uint16_t npkRaw[3] = {0, 0, 0};
 uint32_t phPollMs = 0;
 
 // ---------- กล้อง AI (PlantCam) ต่อ UART ที่ขา RS485 (ถอดบอร์ด RS485 ออก) ----------
-// สาย: กล้อง TX IO14 -> กล่อง IO45 (RS485_RX), กล้อง RX IO21 <- กล่อง IO48 (RS485_TX), GND ร่วมกัน
+// สาย: กล้อง TX IO21 -> กล่อง IO45 (RS485_RX), กล้อง RX IO20 <- กล่อง IO48 (RS485_TX), GND ร่วมกัน
 // ใช้เฉพาะเฟิร์มแวร์กล่องกล้อง (CAM_BOX 1): ไม่อ่านเซนเซอร์ดิน ฟังกล้องที่ 9600 bps ตลอด
 #define CAM_BAUD 9600
 const bool camMode = CAM_BOX && !LORA_MASTER;
