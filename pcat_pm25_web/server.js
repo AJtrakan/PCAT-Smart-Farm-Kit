@@ -10,6 +10,7 @@ const BASE = '/PM2.5';
 const PORT = +process.env.PORT || 3102;
 const PREFIX = process.env.MQTT_PREFIX || 'PCAT_PM25';
 const pool = new Pool();
+const SWAP = new Set((process.env.SWAP_PAIRS || '').split(',').map(s => s.trim()).filter(Boolean));
 const devices = {};   // dev -> {name, last, status, seen}
 
 async function initDb() {
@@ -61,9 +62,16 @@ const server = http.createServer(async (req, res) => {
     if (p === '/' || p === '/index.html') return send(res, 200, fs.readFileSync(path.join(__dirname, 'public/index.html')), 'text/html; charset=utf-8');
     if (p === '/api/devices') {
       const now = Date.now();
-      return send(res, 200, Object.entries(devices).map(([dev, d]) => ({
-        dev, name: d.name, status: d.seen && now - new Date(d.seen) < 5 * 60000 ? 'online' : 'offline', last: d.last,
-      })));
+      return send(res, 200, Object.entries(devices).map(([dev, d]) => {
+        let last = d.last, name = d.name;
+        // ติดเซนเซอร์สลับกัน: SWAP_PAIRS=PMC8C9F2,... -> สลับบทบาทขาเข้า/ขาออกตอนแสดงผล (รวมข้อมูลย้อนหลัง)
+        if (last && SWAP.has(last.pair) && (last.role === 'in' || last.role === 'out')) {
+          const role = last.role === 'in' ? 'out' : 'in';
+          name = `${last.pairName || last.pair} ${role === 'in' ? 'ขาเข้า' : 'ขาออก'}`;
+          last = { ...last, role, name };
+        }
+        return { dev, name, status: d.seen && now - new Date(d.seen) < 5 * 60000 ? 'online' : 'offline', last };
+      }));
     }
     if (p === '/api/history') {
       const dev = u.searchParams.get('dev') || '';
